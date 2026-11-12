@@ -24,3 +24,6 @@ sbom.cdx.json
 .idea/
 .DS_Store
 Thumbs.db
+.safegit/audit.jsonl
+.safegit/receipts/
+.opencode/node_modules/
