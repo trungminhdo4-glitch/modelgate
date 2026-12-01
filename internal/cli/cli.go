@@ -240,8 +240,23 @@ func sameOutputFile(reportPath, sbomPath string) bool {
 	}
 	reportAbs, reportErr := filepath.Abs(reportPath)
 	sbomAbs, sbomErr := filepath.Abs(sbomPath)
-	return reportErr == nil && sbomErr == nil &&
-		(reportAbs == sbomAbs || (runtime.GOOS == "windows" && strings.EqualFold(reportAbs, sbomAbs)))
+	if reportErr != nil || sbomErr != nil {
+		return false
+	}
+	if reportAbs == sbomAbs || (runtime.GOOS == "windows" && strings.EqualFold(reportAbs, sbomAbs)) {
+		return true
+	}
+	sameName := filepath.Base(reportAbs) == filepath.Base(sbomAbs)
+	if runtime.GOOS == "windows" {
+		sameName = strings.EqualFold(filepath.Base(reportAbs), filepath.Base(sbomAbs))
+	}
+	if !sameName {
+		return false
+	}
+	// New files have no identity yet, but their existing parent directories do.
+	reportInfo, reportErr = os.Stat(filepath.Dir(reportAbs))
+	sbomInfo, sbomErr = os.Stat(filepath.Dir(sbomAbs))
+	return reportErr == nil && sbomErr == nil && os.SameFile(reportInfo, sbomInfo)
 }
 
 func (a *App) cmdRules(args []string) int {
