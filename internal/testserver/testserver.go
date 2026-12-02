@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -31,12 +32,26 @@ type File struct {
 	Type    string // tree entry type; defaults to "file" (lets tests simulate hostile servers)
 }
 
+// RangeMode selects how the /resolve/ endpoint answers byte-range requests,
+// so tests can simulate honest and misbehaving servers.
+type RangeMode string
+
+// Range modes for Config.Range.
+const (
+	RangeHonour   RangeMode = ""         // 206 with exactly the requested bytes
+	RangeIgnore   RangeMode = "ignore"   // 200 with the full content, Range ignored
+	RangeTruncate RangeMode = "truncate" // 206 whose body is shorter than its Content-Range
+	RangeLieSize  RangeMode = "lie-size" // 206 whose Content-Range total is wrong
+	RangeOverlong RangeMode = "overlong" // 206 with more bytes than requested
+)
+
 // Config describes one fixture repository.
 type Config struct {
 	ID        string            // e.g. "fixture/benign"
 	RepoType  string            // "model" or "dataset"
 	Current   string            // revision served without a revision suffix
 	Revisions map[string][]File // revision -> files
+	Range     RangeMode         // /resolve/ byte-range behaviour
 }
 
 // Server is a running fixture endpoint.
@@ -46,6 +61,8 @@ type Server struct {
 	mu      sync.Mutex
 	methods []string
 	paths   []string
+	ranges  []string
+	served  map[string]int64
 }
 
 // New starts a fixture server. The caller must call Close.
@@ -74,7 +91,7 @@ func New(cfg Config) (*Server, error) {
 		}
 		cfg.Revisions[rev] = files
 	}
-	s := &Server{cfg: cfg}
+	s := &Server{cfg: cfg, served: map[string]int64{}}
 	s.srv = httptest.NewServer(s)
 	return s, nil
 }
@@ -135,6 +152,33 @@ func (s *Server) Paths() []string {
 	return append([]string(nil), s.paths...)
 }
 
+// Ranges returns the Range header of every request, in order ("" when absent).
+func (s *Server) Ranges() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.ranges...)
+}
+
+// BodyBytes returns how many content bytes the server wrote for paths ending
+// in suffix, across /raw/ and /resolve/ requests.
+func (s *Server) BodyBytes(suffix string) int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var n int64
+	for p, b := range s.served {
+		if strings.HasSuffix(p, suffix) {
+			n += b
+		}
+	}
+	return n
+}
+
+func (s *Server) countServed(path string, n int) {
+	s.mu.Lock()
+	s.served[path] += int64(n)
+	s.mu.Unlock()
+}
+
 // NonGET returns every request that was not a plain GET.
 func (s *Server) NonGET() []string {
 	s.mu.Lock()
@@ -152,6 +196,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	s.methods = append(s.methods, r.Method)
 	s.paths = append(s.paths, r.URL.Path)
+	s.ranges = append(s.ranges, r.Header.Get("Range"))
 	s.mu.Unlock()
 
 	if r.Method != http.MethodGet {
@@ -161,6 +206,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case strings.HasPrefix(r.URL.Path, "/api/models/") || strings.HasPrefix(r.URL.Path, "/api/datasets/"):
 		s.serveAPI(w, r.URL.Path)
+	case strings.Contains(r.URL.Path, "/resolve/"):
+		s.serveResolve(w, r)
 	default:
 		s.serveRaw(w, r.URL.Path)
 	}
@@ -241,37 +288,104 @@ func (s *Server) writeTree(w http.ResponseWriter, files []File) {
 	writeJSON(w, entries)
 }
 
-// serveRaw handles /{id}/raw/{rev}/{path} and /datasets/{id}/raw/{rev}/{path}.
-func (s *Server) serveRaw(w http.ResponseWriter, path string) {
+// lookup resolves /{id}/{kind}/{rev}/{path} and /datasets/{id}/{kind}/{rev}/{path}.
+func (s *Server) lookup(path, kind string) (File, bool) {
 	var rest string
 	switch {
-	case strings.HasPrefix(path, "/datasets/"+s.cfg.ID+"/raw/"):
-		rest = strings.TrimPrefix(path, "/datasets/"+s.cfg.ID+"/raw/")
-	case strings.HasPrefix(path, "/"+s.cfg.ID+"/raw/"):
-		rest = strings.TrimPrefix(path, "/"+s.cfg.ID+"/raw/")
+	case strings.HasPrefix(path, "/datasets/"+s.cfg.ID+"/"+kind+"/"):
+		rest = strings.TrimPrefix(path, "/datasets/"+s.cfg.ID+"/"+kind+"/")
+	case strings.HasPrefix(path, "/"+s.cfg.ID+"/"+kind+"/"):
+		rest = strings.TrimPrefix(path, "/"+s.cfg.ID+"/"+kind+"/")
 	default:
-		http.NotFound(w, nil)
-		return
+		return File{}, false
 	}
 	slash := strings.IndexByte(rest, '/')
 	if slash < 0 {
-		http.NotFound(w, nil)
-		return
+		return File{}, false
 	}
 	rev, file := rest[:slash], rest[slash+1:]
-	files, ok := s.cfg.Revisions[rev]
+	for _, f := range s.cfg.Revisions[rev] {
+		if f.Path == file {
+			return f, true
+		}
+	}
+	return File{}, false
+}
+
+// serveRaw handles /{id}/raw/{rev}/{path} and /datasets/{id}/raw/{rev}/{path}.
+func (s *Server) serveRaw(w http.ResponseWriter, path string) {
+	f, ok := s.lookup(path, "raw")
 	if !ok {
 		http.NotFound(w, nil)
 		return
 	}
-	for _, f := range files {
-		if f.Path == file {
-			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			w.Write(f.Content)
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	n, _ := w.Write(f.Content)
+	s.countServed(path, n)
+}
+
+// serveResolve handles /{id}/resolve/{rev}/{path}: the resolved content
+// (Git LFS objects included), with single-range support shaped by cfg.Range.
+func (s *Server) serveResolve(w http.ResponseWriter, r *http.Request) {
+	f, ok := s.lookup(r.URL.Path, "resolve")
+	if !ok {
+		http.NotFound(w, nil)
+		return
+	}
+	content := f.Content
+	size := int64(len(content))
+	start, end, ranged := parseRange(r.Header.Get("Range"), size)
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Accept-Ranges", "bytes")
+	if !ranged || s.cfg.Range == RangeIgnore {
+		if r.Header.Get("Range") != "" && !ranged && s.cfg.Range != RangeIgnore {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", size))
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
 			return
 		}
+		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+		w.WriteHeader(http.StatusOK)
+		n, _ := w.Write(content)
+		s.countServed(r.URL.Path, n)
+		return
 	}
-	http.NotFound(w, nil)
+	body := content[start : end+1]
+	total := size
+	switch s.cfg.Range {
+	case RangeTruncate:
+		body = body[:len(body)/2]
+	case RangeLieSize:
+		total = size * 4
+	case RangeOverlong:
+		if end+1 < size {
+			body = content[start:min(size, end+1+64)]
+		} else {
+			body = append(append([]byte(nil), body...), make([]byte, 64)...)
+		}
+	}
+	w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
+	w.WriteHeader(http.StatusPartialContent)
+	n, _ := w.Write(body)
+	s.countServed(r.URL.Path, n)
+}
+
+// parseRange parses a single "bytes=a-b" range against size and clamps b to
+// the last byte. Anything else (multi-range, suffix ranges) is unsupported.
+func parseRange(h string, size int64) (start, end int64, ok bool) {
+	spec, found := strings.CutPrefix(h, "bytes=")
+	if !found || strings.Contains(spec, ",") {
+		return 0, 0, false
+	}
+	a, b, found := strings.Cut(spec, "-")
+	if !found || a == "" || b == "" {
+		return 0, 0, false
+	}
+	start, err1 := strconv.ParseInt(a, 10, 64)
+	end, err2 := strconv.ParseInt(b, 10, 64)
+	if err1 != nil || err2 != nil || start < 0 || end < start || start >= size {
+		return 0, 0, false
+	}
+	return start, min(end, size-1), true
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

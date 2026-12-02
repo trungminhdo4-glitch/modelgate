@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -37,6 +38,11 @@ var (
 	ErrInvalidRepoType = errors.New("invalid repository type")
 	// ErrInvalidBaseURL marks a rejected API base URL.
 	ErrInvalidBaseURL = errors.New("invalid api base url")
+	// ErrRangeUnsupported is returned when a server answers a byte-range
+	// request with anything other than exactly the requested bytes: it
+	// ignored the Range header, sent too many or too few bytes, or reported
+	// an inconsistent Content-Range.
+	ErrRangeUnsupported = errors.New("hf: byte range not honoured")
 )
 
 // Response size caps (bytes). They bound memory use on hostile input.
@@ -44,6 +50,9 @@ const (
 	maxMetaBody  = 16 << 20 // 16 MiB for API metadata
 	maxRawBody   = 2 << 20  // 2 MiB for raw files (analysis cap is lower)
 	maxTreePages = 64
+	// MaxRangeBytes is the hard ceiling for one RawRange read, whatever the
+	// caller asks for.
+	MaxRangeBytes = 16 << 20
 )
 
 // maxRedirects bounds redirect chains; only same-origin redirects are followed.
@@ -146,6 +155,17 @@ type Fetcher interface {
 	Meta(ctx context.Context, repoType, id, rev string) (*Meta, error)
 	Tree(ctx context.Context, repoType, id, rev string) ([]TreeEntry, error)
 	Raw(ctx context.Context, repoType, id, rev, path string) ([]byte, error)
+}
+
+// RangeFetcher is implemented by fetchers that can read a bounded byte range
+// of a file's resolved content (Git LFS objects included) without
+// downloading the rest. It is optional: callers type-assert for it and fall
+// back to reporting the file as unscanned when it is missing or fails.
+type RangeFetcher interface {
+	// RawRange returns exactly the bytes [offset, offset+length) of path, or
+	// fewer when the file ends earlier, plus the total file size the server
+	// reported. length must be in (0, MaxRangeBytes].
+	RawRange(ctx context.Context, repoType, id, rev, path string, offset, length int64) (data []byte, total int64, err error)
 }
 
 // Client talks to a Hugging Face-compatible API over GET only.
@@ -516,4 +536,108 @@ func (c *Client) Raw(ctx context.Context, repoType, id, rev, path string) ([]byt
 	u := c.base.String() + root + "/" + escapeID(id) + "/raw/" + escapeRev(rev) + "/" + escapePath(path)
 	body, _, err := c.get(ctx, u, maxRawBody)
 	return body, err
+}
+
+// RawRange reads bytes [offset, offset+length) of one repository file at a
+// revision through the /resolve/ endpoint, which serves the real content of
+// Git LFS objects. It sends a single-range GET and accepts only a 206 whose
+// Content-Range and body match the request exactly; a server that ignores
+// Range (200) is cut off after the cap and reported as ErrRangeUnsupported,
+// so the full object is never downloaded. Redirects follow the same
+// same-origin policy as every other request.
+func (c *Client) RawRange(ctx context.Context, repoType, id, rev, path string, offset, length int64) ([]byte, int64, error) {
+	if err := ValidateRepoType(repoType); err != nil {
+		return nil, 0, err
+	}
+	if err := ValidateRepoID(id); err != nil {
+		return nil, 0, err
+	}
+	if err := ValidateRevision(rev); err != nil {
+		return nil, 0, err
+	}
+	if err := validateFilePath(path); err != nil {
+		return nil, 0, err
+	}
+	if offset < 0 || length <= 0 || length > MaxRangeBytes {
+		return nil, 0, fmt.Errorf("hf: invalid byte range offset=%d length=%d", offset, length)
+	}
+	root, err := repoRoot(repoType)
+	if err != nil {
+		return nil, 0, err
+	}
+	u := c.base.String() + root + "/" + escapeID(id) + "/resolve/" + escapeRev(rev) + "/" + escapePath(path)
+	last := offset + length - 1
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("User-Agent", c.userAgent)
+	req.Header.Set("Accept", "*/*")
+	// identity: a compressed body would make byte offsets meaningless.
+	req.Header.Set("Accept-Encoding", "identity")
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, last))
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return nil, 0, fmt.Errorf("hf: GET %s: %w", u, err)
+	}
+	// Closing without draining drops the connection, so an ignored Range
+	// never turns into a full download.
+	defer resp.Body.Close()
+	switch {
+	case resp.StatusCode == http.StatusNotFound:
+		return nil, 0, fmt.Errorf("%w: GET %s", ErrNotFound, u)
+	case resp.StatusCode == http.StatusOK:
+		return nil, 0, fmt.Errorf("%w: GET %s answered 200 instead of 206", ErrRangeUnsupported, u)
+	case resp.StatusCode != http.StatusPartialContent:
+		return nil, 0, &HTTPError{StatusCode: resp.StatusCode, URL: u}
+	}
+	if ce := resp.Header.Get("Content-Encoding"); ce != "" && !strings.EqualFold(ce, "identity") {
+		return nil, 0, fmt.Errorf("%w: GET %s: content-encoding %q", ErrRangeUnsupported, u, ce)
+	}
+	start, end, total, ok := parseContentRange(resp.Header.Get("Content-Range"))
+	// The server may shorten the range only where the file ends.
+	if !ok || start != offset || end > last || (end < last && end != total-1) {
+		return nil, 0, fmt.Errorf("%w: GET %s: content-range %q for bytes=%d-%d",
+			ErrRangeUnsupported, u, resp.Header.Get("Content-Range"), offset, last)
+	}
+	want := end - start + 1
+	body, err := io.ReadAll(io.LimitReader(resp.Body, want+1))
+	if err != nil {
+		return nil, 0, fmt.Errorf("hf: reading %s: %w", u, err)
+	}
+	if int64(len(body)) != want {
+		return nil, 0, fmt.Errorf("%w: GET %s: got %d byte(s), content-range promised %d",
+			ErrRangeUnsupported, u, len(body), want)
+	}
+	return body, total, nil
+}
+
+// parseContentRange parses "bytes start-end/total" with a known total.
+func parseContentRange(v string) (start, end, total int64, ok bool) {
+	rest, found := strings.CutPrefix(strings.TrimSpace(v), "bytes ")
+	if !found {
+		return 0, 0, 0, false
+	}
+	span, size, found := strings.Cut(rest, "/")
+	if !found {
+		return 0, 0, 0, false
+	}
+	a, b, found := strings.Cut(span, "-")
+	if !found {
+		return 0, 0, 0, false
+	}
+	var err error
+	if start, err = strconv.ParseInt(a, 10, 64); err != nil {
+		return 0, 0, 0, false
+	}
+	if end, err = strconv.ParseInt(b, 10, 64); err != nil {
+		return 0, 0, 0, false
+	}
+	if total, err = strconv.ParseInt(size, 10, 64); err != nil {
+		return 0, 0, 0, false
+	}
+	if start < 0 || end < start || total <= end {
+		return 0, 0, 0, false
+	}
+	return start, end, total, true
 }
