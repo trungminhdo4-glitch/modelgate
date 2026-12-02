@@ -29,6 +29,11 @@ signing and support policy.
 
 ### Security
 
+* `internal/hf`: with the public Hub as `--api-url`, the byte-range header
+  read (only that request) may follow the Hub's 302 to its content CDN:
+  HTTPS, port 443, host `hf.co`, `*.hf.co` or `*.huggingface.co`, no
+  userinfo, redirect cap unchanged. Every other request, and every other
+  `--api-url`, stays strictly same-origin. Documented in SECURITY.md.
 * `MG-DESER-001` covers the whole pickle family and other code-executing
   loaders, not just `pickle.load(s)`, `marshal.loads` and `shelve.open`:
   `marshal.load`, `dill`, `cloudpickle`, `joblib.load`, `jsonpickle.decode`,

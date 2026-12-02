@@ -173,6 +173,10 @@ type Client struct {
 	base      *url.URL
 	hc        *http.Client
 	userAgent string
+	// rangeRedirect decides whether RawRange may follow a redirect that
+	// leaves the API origin. Nil means never (every other request always
+	// stays same-origin).
+	rangeRedirect func(*url.URL) bool
 }
 
 // NewClient builds a client for baseURL. An empty baseURL selects the public
@@ -197,7 +201,37 @@ func NewClient(baseURL string, timeout time.Duration) (*Client, error) {
 	// 10 redirects (including cross-origin) by default; bound that to a small
 	// cap and reject any redirect that is not same-origin with the API base.
 	c.hc.CheckRedirect = c.checkRedirect
+	if strings.EqualFold(base.Scheme, "https") && strings.EqualFold(base.Hostname(), "huggingface.co") && effectivePort(base) == "443" {
+		c.rangeRedirect = isHubCDN
+	}
 	return c, nil
+}
+
+// isHubCDN reports whether u is a Hugging Face content host that the public
+// Hub redirects /resolve/ requests for Git LFS and Xet objects to (for
+// example us.aws.cdn.hf.co, cas-bridge.xethub.hf.co, cdn-lfs.huggingface.co):
+// HTTPS on port 443, no userinfo, host hf.co or *.hf.co or *.huggingface.co.
+// Only RawRange consults it, and only when the API base is the public Hub.
+func isHubCDN(u *url.URL) bool {
+	if u == nil || u.User != nil || !strings.EqualFold(u.Scheme, "https") || effectivePort(u) != "443" {
+		return false
+	}
+	h := strings.ToLower(u.Hostname())
+	return h == "hf.co" || strings.HasSuffix(h, ".hf.co") || strings.HasSuffix(h, ".huggingface.co")
+}
+
+// checkRangeRedirect is checkRedirect for RawRange: same-origin hops are
+// allowed as everywhere, and off-origin hops only when rangeRedirect
+// accepts the target. The redirect cap and userinfo ban still apply.
+func (c *Client) checkRangeRedirect(req *http.Request, via []*http.Request) error {
+	err := c.checkRedirect(req, via)
+	if err == nil || len(via) >= maxRedirects || req.URL.User != nil {
+		return err
+	}
+	if c.rangeRedirect != nil && c.rangeRedirect(req.URL) {
+		return nil
+	}
+	return err
 }
 
 // checkRedirect rejects redirects that leave the API base origin (scheme,
@@ -543,8 +577,9 @@ func (c *Client) Raw(ctx context.Context, repoType, id, rev, path string) ([]byt
 // Git LFS objects. It sends a single-range GET and accepts only a 206 whose
 // Content-Range and body match the request exactly; a server that ignores
 // Range (200) is cut off after the cap and reported as ErrRangeUnsupported,
-// so the full object is never downloaded. Redirects follow the same
-// same-origin policy as every other request.
+// so the full object is never downloaded. Redirects must stay same-origin,
+// except that with the public Hub as API base a hop to a Hugging Face CDN
+// host (isHubCDN) is allowed for this request only.
 func (c *Client) RawRange(ctx context.Context, repoType, id, rev, path string, offset, length int64) ([]byte, int64, error) {
 	if err := ValidateRepoType(repoType); err != nil {
 		return nil, 0, err
@@ -576,7 +611,11 @@ func (c *Client) RawRange(ctx context.Context, repoType, id, rev, path string, o
 	// identity: a compressed body would make byte offsets meaningless.
 	req.Header.Set("Accept-Encoding", "identity")
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, last))
-	resp, err := c.hc.Do(req)
+	// The public Hub serves LFS content from its CDN after a 302; only this
+	// bounded GET may follow that hop (see isHubCDN).
+	hc := *c.hc
+	hc.CheckRedirect = c.checkRangeRedirect
+	resp, err := hc.Do(req)
 	if err != nil {
 		return nil, 0, fmt.Errorf("hf: GET %s: %w", u, err)
 	}

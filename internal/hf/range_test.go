@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -178,5 +179,111 @@ func TestParseContentRange(t *testing.T) {
 		if _, _, _, ok := parseContentRange(in); ok {
 			t.Fatalf("%q: expected rejection", in)
 		}
+	}
+}
+
+func TestIsHubCDN(t *testing.T) {
+	t.Parallel()
+	allow := []string{
+		"https://us.aws.cdn.hf.co/xet-bridge-us/x",
+		"https://cas-bridge.xethub.hf.co/x",
+		"https://cdn-lfs.huggingface.co/x",
+		"https://hf.co/x",
+		"https://CDN-LFS-US-1.HF.CO:443/x",
+	}
+	deny := []string{
+		"http://us.aws.cdn.hf.co/x",        // not HTTPS
+		"https://us.aws.cdn.hf.co:8443/x",  // other port
+		"https://user@cdn.hf.co/x",         // userinfo
+		"https://hf.co.evil.example/x",     // suffix trick
+		"https://evilhf.co/x",              // no dot boundary
+		"https://huggingface.co.evil.io/x", // suffix trick
+		"https://example.com/x",
+	}
+	for _, raw := range allow {
+		u, _ := url.Parse(raw)
+		if !isHubCDN(u) {
+			t.Errorf("isHubCDN(%q) = false, want true", raw)
+		}
+	}
+	for _, raw := range deny {
+		u, _ := url.Parse(raw)
+		if isHubCDN(u) {
+			t.Errorf("isHubCDN(%q) = true, want false", raw)
+		}
+	}
+}
+
+func TestRangeRedirectPolicyOnlyForPublicHub(t *testing.T) {
+	t.Parallel()
+	for base, want := range map[string]bool{
+		"":                                true,
+		"https://huggingface.co":          true,
+		"https://HuggingFace.co/":         true,
+		"http://huggingface.co":           false,
+		"https://huggingface.co:8443":     false,
+		"https://huggingface.co.evil.com": false,
+		"http://127.0.0.1:8080":           false,
+		"https://hf-mirror.example":       false,
+	} {
+		c, err := NewClient(base, time.Second)
+		if err != nil {
+			t.Fatalf("NewClient(%q): %v", base, err)
+		}
+		if got := c.rangeRedirect != nil; got != want {
+			t.Errorf("NewClient(%q): CDN redirect policy %v, want %v", base, got, want)
+		}
+	}
+}
+
+func TestRawRangeFollowsAllowedCDNRedirectOnly(t *testing.T) {
+	t.Parallel()
+	content := []byte("0123456789abcdef")
+	var cdnHits atomic.Int32
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cdnHits.Add(1)
+		if r.Header.Get("Range") != "bytes=2-5" {
+			w.WriteHeader(http.StatusOK)
+			w.Write(content)
+			return
+		}
+		w.Header().Set("Content-Range", "bytes 2-5/16")
+		w.WriteHeader(http.StatusPartialContent)
+		w.Write(content[2:6])
+	}))
+	t.Cleanup(cdn.Close)
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, cdn.URL+"/blob", http.StatusFound)
+	}))
+	t.Cleanup(api.Close)
+	c, err := NewClient(api.URL, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Stand-in for isHubCDN: the test CDN cannot be an *.hf.co host.
+	cdnURL, _ := url.Parse(cdn.URL)
+	c.rangeRedirect = func(u *url.URL) bool { return u.Host == cdnURL.Host }
+
+	data, total, err := c.RawRange(context.Background(), RepoModel, "org/w", "main", "w.bin", 2, 4)
+	if err != nil || string(data) != "2345" || total != 16 {
+		t.Fatalf("RawRange via CDN: %q %d %v", data, total, err)
+	}
+	if cdnHits.Load() != 1 {
+		t.Fatalf("CDN hits = %d, want 1", cdnHits.Load())
+	}
+	// Every other request keeps the same-origin rule on the same client.
+	if _, err := c.Raw(context.Background(), RepoModel, "org/w", "main", "w.bin"); err == nil || !strings.Contains(err.Error(), "cross-origin redirect") {
+		t.Fatalf("Raw must still block the CDN hop, got %v", err)
+	}
+	if cdnHits.Load() != 1 {
+		t.Fatal("Raw contacted the CDN host")
+	}
+	// A hop to any host the policy rejects stays blocked for RawRange too.
+	c.rangeRedirect = func(*url.URL) bool { return false }
+	if _, _, err := c.RawRange(context.Background(), RepoModel, "org/w", "main", "w.bin", 2, 4); err == nil {
+		t.Fatal("rejected redirect target was followed")
+	}
+	if cdnHits.Load() != 1 {
+		t.Fatal("RawRange contacted a rejected host")
 	}
 }
