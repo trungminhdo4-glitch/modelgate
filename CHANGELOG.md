@@ -20,7 +20,7 @@ signing and support policy.
   with counts per reason. Unscanned weights are no longer silently omitted.
 * Bounded byte-range header scans for Git LFS and oversized Safetensors and
   GGUF files (`MG-ST-001`, `MG-GGUF-001`, `MG-TMPL-001`): the 8-byte prefix plus
-  the declared JSON header, or the GGUF KV section in growing chunks, at most
+  the declared JSON header, or the GGUF KV section in doubling chunks from 1 MiB, at most
   16 MiB per file and 64 MiB per revision. Only exact `206` answers that match
   the tree size count; an ignored, truncated, oversized or size-inconsistent
   answer, a cross-origin redirect, or a header past the cap leaves the file in

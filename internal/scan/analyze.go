@@ -736,7 +736,7 @@ func (a *analyzer) rangeSafetensors(ctx context.Context, rf hf.RangeFetcher, fil
 }
 
 // rangeGGUF reads the start of a GGUF file in growing chunks (1 MiB, then
-// x4) up to MaxRangeHeaderBytes and scans its header and KV section. When the
+// x2) up to MaxRangeHeaderBytes and scans its header and KV section. When the
 // KV section runs past that cap, the findings so far are kept and the file
 // counts as over the cap.
 func (a *analyzer) rangeGGUF(ctx context.Context, rf hf.RangeFetcher, file string, size int64, budget *int64) ([]finding.Finding, rangeOutcome, error) {
@@ -746,7 +746,7 @@ func (a *analyzer) rangeGGUF(ctx context.Context, rf hf.RangeFetcher, file strin
 	limit := min(size, MaxRangeHeaderBytes)
 	var data []byte
 	var fs []finding.Finding // findings from the bytes verified so far
-	for next := min(limit, ggufFirstChunk); ; next = min(limit, next*4) {
+	for next := min(limit, ggufFirstChunk); ; next = min(limit, next*2) {
 		chunk, outcome, err := a.readRange(ctx, rf, file, size, int64(len(data)), next-int64(len(data)), budget)
 		if err != nil || outcome != rangeScanned {
 			return fs, outcome, err

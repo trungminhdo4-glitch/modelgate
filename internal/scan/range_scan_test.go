@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -331,5 +332,41 @@ func TestScanGGUFHeaderPrefixDistinguishesCapFromDefect(t *testing.T) {
 	copy(bad, "GGUX")
 	if fs, _ := ScanGGUFHeaderPrefix("x.gguf", bad); len(fs) != 1 || fs[0].Severity != finding.SeverityMedium {
 		t.Fatalf("bad magic in prefix: %+v", fs)
+	}
+}
+
+func TestRangeScanGGUFChunksDoubleToFitKV(t *testing.T) {
+	t.Parallel()
+	// A ~5 MiB KV section (like a large tokenizer vocab) followed by tensor
+	// data: reads of 1, 1, 2 and 4 MiB cover it, 8 MiB in total.
+	filler := ggufStringBytes(string(bytes.Repeat([]byte{'a'}, maxGGUFStringBytes)))
+	var kvs []ggufKV
+	for i := 0; i < 5; i++ {
+		kvs = append(kvs, ggufKV{key: "tokenizer.ggml.filler", vtype: ggufTypeString, raw: filler})
+	}
+	g := ggufWithPadding(kvs, 12<<20)
+	srv := rangeRepo(t, testserver.RangeHonour, testserver.File{Path: "vocab.gguf", Content: g, LFSOID: "lfs01"})
+	res := analyzeRange(t, fetcher(t, srv))
+	if msg := coverageMsg(t, res); msg != "" {
+		t.Fatalf("unexpected coverage gap: %s", msg)
+	}
+	if !analyzedHas(res, "vocab.gguf") {
+		t.Fatalf("vocab.gguf not analyzed: %v", res.AnalyzedFiles)
+	}
+	if got := srv.BodyBytes("vocab.gguf"); got != 8<<20 {
+		t.Errorf("served %d bytes, want %d", got, 8<<20)
+	}
+	var want []string
+	for _, r := range [][2]int{{0, 1}, {1, 2}, {2, 4}, {4, 8}} {
+		want = append(want, fmt.Sprintf("bytes=%d-%d", r[0]<<20, r[1]<<20-1))
+	}
+	var got []string
+	for i, p := range srv.Paths() {
+		if strings.HasSuffix(p, "vocab.gguf") {
+			got = append(got, srv.Ranges()[i])
+		}
+	}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("range requests %v, want %v", got, want)
 	}
 }
