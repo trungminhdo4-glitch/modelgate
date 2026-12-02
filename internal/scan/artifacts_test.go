@@ -74,7 +74,7 @@ func TestAnalyzeCheckpointFormatPinDelta(t *testing.T) {
 		ID: "fixture/artifact-pin", Current: fixtureRev,
 		Revisions: map[string][]testserver.File{
 			oldRev: {{Path: "old.pkl", Content: []byte("inert old fixture")}},
-			fixtureRev: {{Path: "model.safetensors", Content: []byte("inert tensor fixture")},
+			fixtureRev: {{Path: "model.safetensors", Content: buildSafetensors(`{}`, 0)},
 				{Path: "new.pt", Content: []byte("inert new fixture")}},
 		},
 	})
