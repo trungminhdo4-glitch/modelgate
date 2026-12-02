@@ -24,9 +24,12 @@ var (
 	jinjaDunderPattern = regexp.MustCompile(
 		`\b__(?:class|mro|subclasses|globals|builtins|import|init|getattribute|dict|code|closure|loader|spec|reduce|reduce_ex|base|bases)__\b`,
 	)
-	// jinjaAttrFilterPattern matches Jinja's |attr(...) filter targeting a
-	// dunder attribute or dynamic expression.
+	// jinjaAttrFilterPattern matches Jinja's |attr(...) reflection filter.
+	// Legitimate LLM chat templates do not use dynamic attribute reflection.
 	jinjaAttrFilterPattern = regexp.MustCompile(`\|\s*attr\s*\(`)
+	// jinjaEncodedBracketPattern matches hex/unicode-escaped attribute lookups
+	// inside bracket indexing (e.g. ''['\x5f\x5fclass\x5f\x5f']).
+	jinjaEncodedBracketPattern = regexp.MustCompile(`\[\s*['"][^'"]*(?:\\x5f|\\u005f|\\137)[^'"]*['"]\s*\]`)
 	// jinjaExecPattern matches direct execution primitives inside Jinja blocks.
 	jinjaExecPattern = regexp.MustCompile(`\b(?:os\.system|os\.popen|subprocess\.\w+|popen|eval|exec)\s*\(`)
 )
@@ -77,6 +80,39 @@ type jinjaBlock struct {
 	line int
 }
 
+// findJinjaClose locates closeSeq outside single- or double-quoted string
+// literals (respecting backslash escapes) so literals like "}}" cannot split
+// a Jinja2 expression prematurely.
+func findJinjaClose(s, closeSeq string) int {
+	var quote byte
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '\'' || c == '"' {
+			quote = c
+			continue
+		}
+		if strings.HasPrefix(s[i:], closeSeq) {
+			return i
+		}
+	}
+	return -1
+}
+
 // extractJinjaBlocks returns all {{ ... }} and {% ... %} blocks with 1-based
 // starting line numbers, ignoring plain prose and {# ... #} comments.
 func extractJinjaBlocks(src string) []jinjaBlock {
@@ -104,7 +140,12 @@ func extractJinjaBlocks(src string) []jinjaBlock {
 			if closeSeq != "" {
 				startLine := line
 				start := i + 2
-				end := strings.Index(src[start:], closeSeq)
+				var end int
+				if isComment {
+					end = strings.Index(src[start:], closeSeq)
+				} else {
+					end = findJinjaClose(src[start:], closeSeq)
+				}
 				if end < 0 {
 					// Unclosed tag: scan remainder defensively if not a comment.
 					body := src[start:]
@@ -136,16 +177,18 @@ func ScanChatTemplate(file, src string) []finding.Finding {
 		var reason string
 		if m := jinjaDunderPattern.FindString(b.text); m != "" {
 			reason = fmt.Sprintf("Python introspection attribute %q inside Jinja2 template expression", m)
-		} else if jinjaAttrFilterPattern.MatchString(b.text) &&
-			(strings.Contains(b.text, "__") || strings.Contains(b.text, "\\x") || strings.Contains(b.text, "~") || strings.Contains(b.text, "+")) {
-			reason = "Jinja2 |attr(...) filter with dunder or constructed attribute name"
+		} else if jinjaAttrFilterPattern.MatchString(b.text) {
+			reason = "Jinja2 |attr(...) dynamic attribute reflection filter inside chat template"
+		} else if jinjaEncodedBracketPattern.MatchString(b.text) {
+			reason = "Escaped underscore attribute lookup inside Jinja2 bracket indexing"
 		} else if m := jinjaExecPattern.FindString(b.text); m != "" {
 			reason = fmt.Sprintf("Execution primitive %q inside Jinja2 template expression", strings.TrimSpace(m))
 		}
 		if reason != "" {
 			excerpt := strings.TrimSpace(b.text)
-			if len(excerpt) > 160 {
-				excerpt = excerpt[:160] + "..."
+			runes := []rune(excerpt)
+			if len(runes) > 160 {
+				excerpt = string(runes[:160]) + "..."
 			}
 			return []finding.Finding{{
 				Rule:        RuleChatTemplateInjection,
@@ -189,6 +232,9 @@ func (a *analyzer) chatTemplateFindings(ctx context.Context, tokenizerCfg *Model
 		}
 	}
 	sort.Strings(jinjaFiles)
+	if len(jinjaFiles) > a.opts.MaxFiles {
+		jinjaFiles = jinjaFiles[:a.opts.MaxFiles]
+	}
 
 	for _, file := range jinjaFiles {
 		entry := a.fileIndex[file]

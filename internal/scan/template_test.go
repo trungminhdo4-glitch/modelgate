@@ -38,6 +38,9 @@ func TestScanChatTemplateDetectsUnsafeConstructs(t *testing.T) {
 		{"dunder_class", `{{ ''.__class__.__mro__[1].__subclasses__() }}`},
 		{"cycler_globals", `{% set x = cycler.__init__.__globals__ %}{{ x }}`},
 		{"attr_filter_dunder", `{{ '' | attr('__class__') }}`},
+		{"attr_filter_variable", `{% set u = '_' %}{% set c = [u,u,'class',u,u]|join %}{{ ''|attr(c) }}`},
+		{"quote_split_evasion", `{{ "}}" ~ ''.__class__.__mro__[1].__subclasses__() }}`},
+		{"hex_bracket_lookup", `{{ ''['\x5f\x5fclass\x5f\x5f'] }}`},
 		{"direct_exec_call", `{{ os.popen('id').read() }}`},
 	}
 	for _, tc := range cases {
