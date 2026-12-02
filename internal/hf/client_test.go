@@ -433,7 +433,7 @@ func TestCrossOriginRedirectBlocked(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
-	if _, err := c.get(context.Background(), a.URL+"/x", maxRawBody); err == nil {
+	if _, _, err := c.get(context.Background(), a.URL+"/x", maxRawBody); err == nil {
 		t.Fatal("expected cross-origin redirect to be blocked")
 	}
 	if atomic.LoadInt32(&bCalled) != 0 {
@@ -456,7 +456,7 @@ func TestSameOriginRedirectFollowed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
-	body, err := c.get(context.Background(), s.URL+"/redirect", maxRawBody)
+	body, _, err := c.get(context.Background(), s.URL+"/redirect", maxRawBody)
 	if err != nil {
 		t.Fatalf("same-origin redirect should be followed: %v", err)
 	}

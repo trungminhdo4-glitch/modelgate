@@ -195,6 +195,12 @@ func (c *Client) checkRedirect(req *http.Request, via []*http.Request) error {
 	if target.User != nil {
 		return fmt.Errorf("hf: redirect to %q: userinfo not allowed", target.Redacted())
 	}
+	if target.Fragment != "" {
+		return fmt.Errorf("hf: redirect to %q: fragment not allowed", target.Redacted())
+	}
+	if strings.Contains(target.Path, "..") {
+		return fmt.Errorf("hf: redirect to %q: dot-dot path segment not allowed", target.Redacted())
+	}
 	if !sameOrigin(c.base, target) {
 		return fmt.Errorf("hf: cross-origin redirect to %q blocked", target.Redacted())
 	}
@@ -266,6 +272,13 @@ func (c *Client) get(ctx context.Context, u string, limit int64) ([]byte, *http.
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, nil, &HTTPError{StatusCode: resp.StatusCode, URL: u}
+	}
+	// Defense in depth (Finding C): confirm the FINAL request after any
+	// redirects is still same-origin with the API base and carries no userinfo.
+	if resp.Request != nil && resp.Request.URL != nil {
+		if resp.Request.URL.User != nil || !sameOrigin(c.base, resp.Request.URL) {
+			return nil, nil, fmt.Errorf("hf: final request %q is not same-origin with api base", resp.Request.URL.Redacted())
+		}
 	}
 	limited := io.LimitReader(resp.Body, limit+1)
 	body, err := io.ReadAll(limited)
