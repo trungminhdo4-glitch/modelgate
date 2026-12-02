@@ -272,6 +272,13 @@ func (a *analyzer) run(ctx context.Context) (files []string, findings []finding.
 		findings = append(findings, tmplFindings...)
 	}
 
+	binFiles, binFindings, err := a.binaryHeaderFindings(ctx)
+	if err != nil {
+		return nil, nil, trust, nil, err
+	}
+	files = append(files, binFiles...)
+	findings = append(findings, binFindings...)
+
 	if a.opts.RepoType == hf.RepoDataset {
 		targets, trust.DatasetScripts = a.datasetScripts()
 		if len(targets) > 0 {
@@ -514,6 +521,54 @@ func (a *analyzer) autoMapTargets(cfg *ModelConfig, file string, findings []find
 		targets = append(targets, path)
 	}
 	return targets, findings
+}
+
+// binaryHeaderFindings inspects small, non-LFS Safetensors, GGUF, and ONNX
+// artifacts in the repository tree. Large weight blobs and Git LFS objects are
+// skipped strictly before any GET request is issued.
+func (a *analyzer) binaryHeaderFindings(ctx context.Context) ([]string, []finding.Finding, error) {
+	var candidates []string
+	for p, entry := range a.fileIndex {
+		if entry.LFS != nil {
+			continue
+		}
+		if entry.Size <= 0 || entry.Size > a.opts.MaxFileBytes {
+			continue
+		}
+		switch strings.ToLower(pathpkg.Ext(p)) {
+		case ".safetensors", ".gguf", ".onnx":
+			candidates = append(candidates, p)
+		}
+	}
+	sort.Strings(candidates)
+	if len(candidates) > a.opts.MaxFiles {
+		candidates = candidates[:a.opts.MaxFiles]
+	}
+
+	var analyzed []string
+	var findings []finding.Finding
+	for _, file := range candidates {
+		raw, err := a.f.Raw(ctx, a.opts.RepoType, a.opts.RepoID, a.rev, file)
+		if err != nil {
+			if hf.IsNotFound(err) || errors.Is(err, hf.ErrTooLarge) {
+				continue
+			}
+			return analyzed, findings, fmt.Errorf("reading %s: %w", file, err)
+		}
+		if int64(len(raw)) > a.opts.MaxFileBytes || isLFSPointer(raw) {
+			continue
+		}
+		analyzed = append(analyzed, file)
+		switch strings.ToLower(pathpkg.Ext(file)) {
+		case ".safetensors":
+			findings = append(findings, ScanSafetensorsHeader(file, raw, int64(len(raw)))...)
+		case ".gguf":
+			findings = append(findings, ScanGGUFHeader(file, raw)...)
+		case ".onnx":
+			findings = append(findings, ScanONNXExternalData(file, raw)...)
+		}
+	}
+	return analyzed, findings, nil
 }
 
 // datasetScripts lists every Python file of a dataset repository.
