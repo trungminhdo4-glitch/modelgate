@@ -18,6 +18,14 @@ signing and support policy.
 * Info-level `MG-LIMIT-001` coverage notice when Safetensors, GGUF, or ONNX
   files are not header-scanned (Git LFS, size limit, file limit, or unreadable),
   with counts per reason. Unscanned weights are no longer silently omitted.
+* Bounded byte-range header scans for Git LFS and oversized Safetensors and
+  GGUF files (`MG-ST-001`, `MG-GGUF-001`, `MG-TMPL-001`): the 8-byte prefix plus
+  the declared JSON header, or the GGUF KV section in growing chunks, at most
+  16 MiB per file and 64 MiB per revision. Only exact `206` answers that match
+  the tree size count; an ignored, truncated, oversized or size-inconsistent
+  answer, a cross-origin redirect, or a header past the cap leaves the file in
+  the `MG-LIMIT-001` coverage notice. Large ONNX files are not range-scanned:
+  ONNX has no bounded header that could show `external_data` is absent.
 
 ### Security
 

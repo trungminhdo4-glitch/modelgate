@@ -202,14 +202,30 @@ func (r *ggufReader) skipValue(vtype uint32, depth int) (ggufErrKind, string) {
 // It enforces strict bounds on counts, string lengths, and integer arithmetic,
 // and forwards any tokenizer.chat_template string values to ScanChatTemplate.
 func ScanGGUFHeader(file string, header []byte) []finding.Finding {
+	findings, _ := scanGGUF(file, header, false)
+	return findings
+}
+
+// ScanGGUFHeaderPrefix scans the first bytes of a larger GGUF file. Running
+// out of bytes is not a defect here: it returns incomplete=true instead of a
+// truncation finding, together with every finding raised before that point.
+// An incomplete result means the KV section was only partly covered.
+func ScanGGUFHeaderPrefix(file string, prefix []byte) (findings []finding.Finding, incomplete bool) {
+	return scanGGUF(file, prefix, true)
+}
+
+func scanGGUF(file string, header []byte, prefix bool) ([]finding.Finding, bool) {
 	if len(header) < ggufMinHeaderSize {
+		if prefix {
+			return nil, true
+		}
 		return []finding.Finding{ggufFinding(
 			file,
 			finding.SeverityMedium,
 			"Truncated GGUF header",
 			fmt.Sprintf("GGUF file %s has only %d byte(s); expected at least %d bytes.", file, len(header), ggufMinHeaderSize),
 			fmt.Sprintf("len=%d", len(header)),
-		)}
+		)}, false
 	}
 	if string(header[:4]) != ggufMagic {
 		return []finding.Finding{ggufFinding(
@@ -218,7 +234,7 @@ func ScanGGUFHeader(file string, header []byte) []finding.Finding {
 			"Invalid GGUF magic header",
 			fmt.Sprintf("GGUF file %s does not start with the 4-byte %q magic header.", file, ggufMagic),
 			fmt.Sprintf("magic=%x", header[:4]),
-		)}
+		)}, false
 	}
 
 	r := &ggufReader{data: header, pos: 4}
@@ -230,7 +246,7 @@ func ScanGGUFHeader(file string, header []byte) []finding.Finding {
 			"Unsupported or malformed GGUF version",
 			fmt.Sprintf("GGUF file %s declares version %d; expected GGUF v2 or v3.", file, version),
 			fmt.Sprintf("version=%d", version),
-		)}
+		)}, false
 	}
 
 	tensorCount, _ := r.readUint64()
@@ -241,7 +257,7 @@ func ScanGGUFHeader(file string, header []byte) []finding.Finding {
 			"Oversized GGUF tensor count",
 			fmt.Sprintf("GGUF file %s declares %d tensors (cap %d), risking parser overflow or memory exhaustion.", file, tensorCount, maxGGUFTensorCount),
 			fmt.Sprintf("tensor_count=%d", tensorCount),
-		)}
+		)}, false
 	}
 
 	kvCount, _ := r.readUint64()
@@ -252,7 +268,7 @@ func ScanGGUFHeader(file string, header []byte) []finding.Finding {
 			"Oversized GGUF metadata KV count",
 			fmt.Sprintf("GGUF file %s declares %d metadata KV entries (cap %d), risking parser overflow or memory exhaustion.", file, kvCount, maxGGUFKVCount),
 			fmt.Sprintf("metadata_kv_count=%d", kvCount),
-		)}
+		)}, false
 	}
 
 	var findings []finding.Finding
@@ -266,9 +282,12 @@ func ScanGGUFHeader(file string, header []byte) []finding.Finding {
 				fmt.Sprintf("GGUF metadata entry %d in %s declares a key exceeding %d bytes.", i, file, maxGGUFKeyBytes),
 				fmt.Sprintf("kv_index=%d", i),
 			))
-			return findings
+			return findings, false
 		}
 		if !ok {
+			if prefix {
+				return findings, true
+			}
 			findings = append(findings, ggufFinding(
 				file,
 				finding.SeverityMedium,
@@ -276,11 +295,14 @@ func ScanGGUFHeader(file string, header []byte) []finding.Finding {
 				fmt.Sprintf("GGUF metadata entry %d in %s ended unexpectedly while reading key.", i, file),
 				fmt.Sprintf("kv_index=%d", i),
 			))
-			return findings
+			return findings, false
 		}
 
 		vtype, ok := r.readUint32()
 		if !ok {
+			if prefix {
+				return findings, true
+			}
 			findings = append(findings, ggufFinding(
 				file,
 				finding.SeverityMedium,
@@ -288,7 +310,7 @@ func ScanGGUFHeader(file string, header []byte) []finding.Finding {
 				fmt.Sprintf("GGUF metadata key %q in %s is missing its value type.", key, file),
 				key,
 			))
-			return findings
+			return findings, false
 		}
 
 		if (key == "tokenizer.chat_template" || strings.HasPrefix(key, "tokenizer.chat_template.")) && vtype == ggufTypeString {
@@ -301,9 +323,12 @@ func ScanGGUFHeader(file string, header []byte) []finding.Finding {
 					fmt.Sprintf("GGUF metadata key %q in %s exceeds the %d-byte string cap.", key, file, maxGGUFStringBytes),
 					key,
 				))
-				return findings
+				return findings, false
 			}
 			if !ok {
+				if prefix {
+					return findings, true
+				}
 				findings = append(findings, ggufFinding(
 					file,
 					finding.SeverityMedium,
@@ -311,7 +336,7 @@ func ScanGGUFHeader(file string, header []byte) []finding.Finding {
 					fmt.Sprintf("GGUF metadata key %q in %s ended unexpectedly while reading template bytes.", key, file),
 					key,
 				))
-				return findings
+				return findings, false
 			}
 			label := fmt.Sprintf("%s#%s", file, key)
 			findings = append(findings, ScanChatTemplate(label, tmpl)...)
@@ -319,6 +344,9 @@ func ScanGGUFHeader(file string, header []byte) []finding.Finding {
 		}
 
 		if kind, detail := r.skipValue(vtype, 0); kind != ggufOK {
+			if prefix && kind == ggufTruncated {
+				return findings, true
+			}
 			sev := finding.SeverityMedium
 			title := "Malformed GGUF metadata value"
 			if kind == ggufOversized {
@@ -334,9 +362,9 @@ func ScanGGUFHeader(file string, header []byte) []finding.Finding {
 				fmt.Sprintf("GGUF metadata key %q in %s: %s.", key, file, detail),
 				key,
 			))
-			return findings
+			return findings, false
 		}
 	}
 
-	return findings
+	return findings, false
 }

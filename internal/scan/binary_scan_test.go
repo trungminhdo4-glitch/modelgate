@@ -414,7 +414,9 @@ func TestAnalyzeBinaryHeaderScanAndLFSGating(t *testing.T) {
 			{Path: "small.safetensors", Content: badST},
 			{Path: "small.gguf", Content: badGGUF},
 			{Path: "small.onnx", Content: badONNX},
-			// Must NEVER be downloaded: LFS-backed and oversized weight files.
+			// Never downloaded whole: the LFS file is header-scanned with
+			// byte ranges; the "huge" file's server-reported size differs
+			// from the tree, so it stays unscanned.
 			{Path: "weights-lfs.safetensors", Content: badST, LFSOID: "deadbeef01"},
 			{Path: "weights-huge.gguf", Content: badGGUF, Size: 5 << 30},
 		}},
@@ -425,10 +427,12 @@ func TestAnalyzeBinaryHeaderScanAndLFSGating(t *testing.T) {
 		t.Fatalf("Analyze: %v", err)
 	}
 
-	// Verify LFS and oversized weight files were NEVER requested.
-	for _, p := range srv.Paths() {
-		if strings.Contains(p, "weights-lfs.safetensors") || strings.Contains(p, "weights-huge.gguf") {
-			t.Fatalf("Analyze must not download LFS or oversized weights, but requested %q", p)
+	// LFS and oversized weight files are only ever requested by byte range.
+	paths, ranges := srv.Paths(), srv.Ranges()
+	for i, p := range paths {
+		if (strings.Contains(p, "weights-lfs.safetensors") || strings.Contains(p, "weights-huge.gguf")) &&
+			(!strings.Contains(p, "/resolve/") || ranges[i] == "") {
+			t.Fatalf("Analyze must not download LFS or oversized weights whole, but requested %q (Range %q)", p, ranges[i])
 		}
 	}
 
@@ -453,7 +457,7 @@ func TestAnalyzeBinaryHeaderScanAndLFSGating(t *testing.T) {
 		t.Fatalf("expected exactly one weight coverage finding, got %+v", coverage)
 	}
 	msg := coverage[0].Message
-	for _, want := range []string{"2 Safetensors/GGUF/ONNX file(s) were not header-scanned", "Git LFS: 1", "limit: 1", "3 were scanned"} {
+	for _, want := range []string{"1 Safetensors/GGUF/ONNX file(s) were not header-scanned", "refused or inconsistent: 1", "4 were scanned (1 via bounded byte-range reads)"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("coverage message %q missing %q", msg, want)
 		}

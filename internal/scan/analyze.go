@@ -3,6 +3,7 @@ package scan
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	pathpkg "path"
@@ -523,32 +524,72 @@ func (a *analyzer) autoMapTargets(cfg *ModelConfig, file string, findings []find
 	return targets, findings
 }
 
-// binaryHeaderFindings inspects small, non-LFS Safetensors, GGUF, and ONNX
-// artifacts in the repository tree. Large weight blobs and Git LFS objects are
-// skipped strictly before any GET request is issued.
+// Byte-range header scanning of large or Git LFS weight files.
+const (
+	// MaxRangeHeaderBytes caps how much of one weight file is read: the
+	// Safetensors JSON header, or the GGUF prefix holding the KV section.
+	MaxRangeHeaderBytes = hf.MaxRangeBytes
+	// maxRangeBudgetBytes caps the bytes read by range requests in one
+	// revision analysis, so a repository full of large headers cannot turn
+	// the scan into a bulk download.
+	maxRangeBudgetBytes = 64 << 20
+	safetensorsPrefix   = 8
+	ggufFirstChunk      = 1 << 20
+)
+
+// weightCoverage counts why weight files were not (fully) header-scanned.
+type weightCoverage struct {
+	lfs, size, limit, fetched      int // not attempted, or small file unreadable
+	rangeFailed, cap, onnx, budget int // byte-range path
+	scanned, ranged                int
+}
+
+func (c weightCoverage) skipped() int {
+	return c.lfs + c.size + c.limit + c.fetched + c.rangeFailed + c.cap + c.onnx + c.budget
+}
+
+// binaryHeaderFindings inspects Safetensors, GGUF, and ONNX artifacts in the
+// repository tree. Small non-LFS files are fetched whole. Large files and Git
+// LFS objects are never downloaded: when the fetcher supports byte ranges,
+// Safetensors and GGUF headers are read with bounded range requests; anything
+// that cannot be covered that way is counted in the coverage notice.
 func (a *analyzer) binaryHeaderFindings(ctx context.Context) ([]string, []finding.Finding, error) {
-	var candidates []string
-	var skipLFS, skipSize, skipLimit, skipFetched int
+	rf, canRange := a.f.(hf.RangeFetcher)
+	var cov weightCoverage
+	var candidates, ranged []string
 	for p, entry := range a.fileIndex {
-		switch strings.ToLower(pathpkg.Ext(p)) {
+		ext := strings.ToLower(pathpkg.Ext(p))
+		switch ext {
 		case ".safetensors", ".gguf", ".onnx":
 		default:
 			continue
 		}
-		if entry.LFS != nil {
-			skipLFS++
-			continue
+		small := entry.LFS == nil && entry.Size > 0 && entry.Size <= a.opts.MaxFileBytes
+		switch {
+		case small:
+			candidates = append(candidates, p)
+		case !canRange && entry.LFS != nil:
+			cov.lfs++
+		case !canRange:
+			cov.size++
+		case ext == ".onnx":
+			// ONNX is one protobuf message without a header or index:
+			// external_data entries may sit anywhere in the graph, so no
+			// bounded prefix can show they are absent.
+			cov.onnx++
+		default:
+			ranged = append(ranged, p)
 		}
-		if entry.Size <= 0 || entry.Size > a.opts.MaxFileBytes {
-			skipSize++
-			continue
-		}
-		candidates = append(candidates, p)
 	}
 	sort.Strings(candidates)
 	if len(candidates) > a.opts.MaxFiles {
-		skipLimit = len(candidates) - a.opts.MaxFiles
+		cov.limit += len(candidates) - a.opts.MaxFiles
 		candidates = candidates[:a.opts.MaxFiles]
+	}
+	sort.Strings(ranged)
+	if len(ranged) > a.opts.MaxFiles {
+		cov.limit += len(ranged) - a.opts.MaxFiles
+		ranged = ranged[:a.opts.MaxFiles]
 	}
 
 	var analyzed []string
@@ -557,13 +598,13 @@ func (a *analyzer) binaryHeaderFindings(ctx context.Context) ([]string, []findin
 		raw, err := a.f.Raw(ctx, a.opts.RepoType, a.opts.RepoID, a.rev, file)
 		if err != nil {
 			if hf.IsNotFound(err) || errors.Is(err, hf.ErrTooLarge) {
-				skipFetched++
+				cov.fetched++
 				continue
 			}
 			return analyzed, findings, fmt.Errorf("reading %s: %w", file, err)
 		}
 		if int64(len(raw)) > a.opts.MaxFileBytes || isLFSPointer(raw) {
-			skipFetched++
+			cov.fetched++
 			continue
 		}
 		analyzed = append(analyzed, file)
@@ -576,21 +617,153 @@ func (a *analyzer) binaryHeaderFindings(ctx context.Context) ([]string, []findin
 			findings = append(findings, ScanONNXExternalData(file, raw)...)
 		}
 	}
-	if skipped := skipLFS + skipSize + skipLimit + skipFetched; skipped > 0 {
+
+	budget := int64(maxRangeBudgetBytes)
+	for _, file := range ranged {
+		entry := a.fileIndex[file]
+		size := entry.Size
+		if entry.LFS != nil {
+			size = entry.LFS.Size
+		}
+		var fs []finding.Finding
+		var outcome rangeOutcome
+		var err error
+		if strings.ToLower(pathpkg.Ext(file)) == ".safetensors" {
+			fs, outcome, err = a.rangeSafetensors(ctx, rf, file, size, &budget)
+		} else {
+			fs, outcome, err = a.rangeGGUF(ctx, rf, file, size, &budget)
+		}
+		if err != nil {
+			return analyzed, findings, err
+		}
+		// Positive findings stand even when coverage was partial.
+		findings = append(findings, fs...)
+		switch outcome {
+		case rangeScanned:
+			analyzed = append(analyzed, file)
+			cov.ranged++
+		case rangeFailed:
+			cov.rangeFailed++
+		case rangeOverCap:
+			cov.cap++
+		case rangeOverBudget:
+			cov.budget++
+		}
+	}
+	cov.scanned = len(analyzed)
+
+	if skipped := cov.skipped(); skipped > 0 {
 		// A weight file that was not header-scanned is unknown, not clean.
 		// Say so explicitly instead of letting silence read as coverage.
 		findings = append(findings, finding.Finding{
 			Rule:     RuleLimit,
 			Severity: finding.SeverityInfo,
 			Title:    "Model weight headers not scanned",
-			Message: fmt.Sprintf("%d Safetensors/GGUF/ONNX file(s) were not header-scanned "+
-				"(Git LFS: %d, over %d-byte limit: %d, over %d-file limit: %d, unreadable or LFS pointer: %d); "+
-				"%d were scanned.",
-				skipped, skipLFS, a.opts.MaxFileBytes, skipSize, a.opts.MaxFiles, skipLimit, skipFetched, len(analyzed)),
+			Message: fmt.Sprintf("%d Safetensors/GGUF/ONNX file(s) were not header-scanned or only partly "+
+				"(Git LFS: %d, over %d-byte limit: %d, over %d-file limit: %d, unreadable or LFS pointer: %d, "+
+				"byte-range read refused or inconsistent: %d, header beyond %d-byte range cap: %d, "+
+				"large ONNX without a bounded header: %d, %d-byte range budget exhausted: %d); "+
+				"%d were scanned (%d via bounded byte-range reads).",
+				skipped, cov.lfs, a.opts.MaxFileBytes, cov.size, a.opts.MaxFiles, cov.limit, cov.fetched,
+				cov.rangeFailed, MaxRangeHeaderBytes, cov.cap, cov.onnx, maxRangeBudgetBytes, cov.budget,
+				cov.scanned, cov.ranged),
 			Remediation: "Do not treat unscanned weight files as clean; inspect them out-of-band if you need assurance.",
 		})
 	}
 	return analyzed, findings, nil
+}
+
+type rangeOutcome int
+
+const (
+	rangeScanned rangeOutcome = iota
+	rangeFailed
+	rangeOverCap
+	rangeOverBudget
+)
+
+// readRange performs one bounded range read and charges it to the budget.
+// Every failure except a cancelled context becomes rangeFailed: a server
+// that ignores Range, redirects off-origin, or reports a size that differs
+// from the tree leaves the file unscanned, never aborts the run, and never
+// yields a partial download.
+func (a *analyzer) readRange(ctx context.Context, rf hf.RangeFetcher, file string, size, offset, length int64, budget *int64) ([]byte, rangeOutcome, error) {
+	if length > *budget {
+		return nil, rangeOverBudget, nil
+	}
+	*budget -= length
+	data, total, err := rf.RawRange(ctx, a.opts.RepoType, a.opts.RepoID, a.rev, file, offset, length)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, rangeFailed, ctx.Err()
+		}
+		return nil, rangeFailed, nil
+	}
+	if total != size || int64(len(data)) != min(length, size-offset) {
+		return nil, rangeFailed, nil
+	}
+	return data, rangeScanned, nil
+}
+
+// rangeSafetensors reads the 8-byte length prefix, then exactly the declared
+// JSON header, and validates it against the file size the tree and the
+// server agree on.
+func (a *analyzer) rangeSafetensors(ctx context.Context, rf hf.RangeFetcher, file string, size int64, budget *int64) ([]finding.Finding, rangeOutcome, error) {
+	if size <= 0 {
+		return nil, rangeFailed, nil
+	}
+	head, outcome, err := a.readRange(ctx, rf, file, size, 0, min(size, safetensorsPrefix), budget)
+	if err != nil || outcome != rangeScanned {
+		return nil, outcome, err
+	}
+	if len(head) < safetensorsPrefix {
+		return ScanSafetensorsHeader(file, head, size), rangeScanned, nil
+	}
+	headerLen := binary.LittleEndian.Uint64(head)
+	// Zero, over the spec cap, or past the end of the file: the prefix alone
+	// proves the defect, and the scanner reports it from these 8 bytes.
+	if headerLen == 0 || headerLen > maxSafetensorsHeaderBytes || int64(headerLen) > size-safetensorsPrefix {
+		return ScanSafetensorsHeader(file, head, size), rangeScanned, nil
+	}
+	if int64(headerLen) > MaxRangeHeaderBytes {
+		return nil, rangeOverCap, nil
+	}
+	meta, outcome, err := a.readRange(ctx, rf, file, size, safetensorsPrefix, int64(headerLen), budget)
+	if err != nil || outcome != rangeScanned {
+		return nil, outcome, err
+	}
+	return ScanSafetensorsHeader(file, append(head, meta...), size), rangeScanned, nil
+}
+
+// rangeGGUF reads the start of a GGUF file in growing chunks (1 MiB, then
+// x4) up to MaxRangeHeaderBytes and scans its header and KV section. When the
+// KV section runs past that cap, the findings so far are kept and the file
+// counts as over the cap.
+func (a *analyzer) rangeGGUF(ctx context.Context, rf hf.RangeFetcher, file string, size int64, budget *int64) ([]finding.Finding, rangeOutcome, error) {
+	if size <= 0 {
+		return nil, rangeFailed, nil
+	}
+	limit := min(size, MaxRangeHeaderBytes)
+	var data []byte
+	var fs []finding.Finding // findings from the bytes verified so far
+	for next := min(limit, ggufFirstChunk); ; next = min(limit, next*4) {
+		chunk, outcome, err := a.readRange(ctx, rf, file, size, int64(len(data)), next-int64(len(data)), budget)
+		if err != nil || outcome != rangeScanned {
+			return fs, outcome, err
+		}
+		data = append(data, chunk...)
+		if int64(len(data)) == size {
+			return ScanGGUFHeader(file, data), rangeScanned, nil
+		}
+		var incomplete bool
+		fs, incomplete = ScanGGUFHeaderPrefix(file, data)
+		if !incomplete {
+			return fs, rangeScanned, nil
+		}
+		if next == limit {
+			return fs, rangeOverCap, nil
+		}
+	}
 }
 
 // datasetScripts lists every Python file of a dataset repository.
