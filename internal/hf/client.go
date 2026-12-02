@@ -46,6 +46,9 @@ const (
 	maxTreePages = 64
 )
 
+// maxRedirects bounds redirect chains; only same-origin redirects are followed.
+const maxRedirects = 5
+
 var (
 	repoID         = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*$`)
 	revSeg         = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
@@ -165,11 +168,65 @@ func NewClient(baseURL string, timeout time.Duration) (*Client, error) {
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
-	return &Client{
+	c := &Client{
 		base:      base,
 		hc:        &http.Client{Timeout: timeout},
 		userAgent: "modelgate/readonly (+https://github.com/trungminhdo4-glitch/modelgate)",
-	}, nil
+	}
+	// Read-only by construction means exactly one egress host. Go follows up to
+	// 10 redirects (including cross-origin) by default; bound that to a small
+	// cap and reject any redirect that is not same-origin with the API base.
+	c.hc.CheckRedirect = c.checkRedirect
+	return c, nil
+}
+
+// checkRedirect rejects redirects that leave the API base origin (scheme,
+// host, port), carry userinfo, or exceed the redirect cap. Combined with
+// GET-only requests, a hostile or misbehaving server cannot pivot the client
+// to another host or re-disclose a different source.
+func (c *Client) checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= maxRedirects {
+		return fmt.Errorf("hf: stopped after %d redirects", maxRedirects)
+	}
+	if len(via) == 0 {
+		return nil
+	}
+	target := req.URL
+	if target.User != nil {
+		return fmt.Errorf("hf: redirect to %q: userinfo not allowed", target.Redacted())
+	}
+	if !sameOrigin(c.base, target) {
+		return fmt.Errorf("hf: cross-origin redirect to %q blocked", target.Redacted())
+	}
+	return nil
+}
+
+// sameOrigin reports whether a and b share scheme, host and effective port.
+func sameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if !strings.EqualFold(a.Scheme, b.Scheme) {
+		return false
+	}
+	if !strings.EqualFold(a.Hostname(), b.Hostname()) {
+		return false
+	}
+	return effectivePort(a) == effectivePort(b)
+}
+
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
 }
 
 // HTTPError reports a non-2xx response.
