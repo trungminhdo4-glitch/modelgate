@@ -19,6 +19,12 @@ signing and support policy.
 
 ### Changed
 
+* `internal/hf`: the read-only client no longer follows arbitrary HTTP
+  redirects. `CheckRedirect` allows at most 5 redirects and only
+  same-origin redirects (identical scheme, host and effective port vs. the
+  `--api-url` base; no userinfo in the target). A cross-origin redirect
+  fails closed and the other host is never contacted, restoring the
+  documented "only outbound GET to `--api-url`" guarantee.
 * Support window (README, RELEASING) is now explicitly **best effort** - an
   intention of a non-commercial project, not a binding commitment or SLA.
 * Repository initialization and bootstrap are documented as a command set
