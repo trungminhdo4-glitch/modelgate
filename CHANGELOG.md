@@ -15,6 +15,9 @@ signing and support policy.
   may use pickle serialization, including standard PyTorch weight shards. No
   weight contents are downloaded or deserialized. Notices use low severity and
   flow through the existing reports and pin comparisons.
+* Info-level `MG-LIMIT-001` coverage notice when Safetensors, GGUF, or ONNX
+  files are not header-scanned (Git LFS, size limit, file limit, or unreadable),
+  with counts per reason. Unscanned weights are no longer silently omitted.
 
 ### Security
 

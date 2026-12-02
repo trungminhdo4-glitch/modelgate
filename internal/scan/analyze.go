@@ -528,20 +528,26 @@ func (a *analyzer) autoMapTargets(cfg *ModelConfig, file string, findings []find
 // skipped strictly before any GET request is issued.
 func (a *analyzer) binaryHeaderFindings(ctx context.Context) ([]string, []finding.Finding, error) {
 	var candidates []string
+	var skipLFS, skipSize, skipLimit, skipFetched int
 	for p, entry := range a.fileIndex {
+		switch strings.ToLower(pathpkg.Ext(p)) {
+		case ".safetensors", ".gguf", ".onnx":
+		default:
+			continue
+		}
 		if entry.LFS != nil {
+			skipLFS++
 			continue
 		}
 		if entry.Size <= 0 || entry.Size > a.opts.MaxFileBytes {
+			skipSize++
 			continue
 		}
-		switch strings.ToLower(pathpkg.Ext(p)) {
-		case ".safetensors", ".gguf", ".onnx":
-			candidates = append(candidates, p)
-		}
+		candidates = append(candidates, p)
 	}
 	sort.Strings(candidates)
 	if len(candidates) > a.opts.MaxFiles {
+		skipLimit = len(candidates) - a.opts.MaxFiles
 		candidates = candidates[:a.opts.MaxFiles]
 	}
 
@@ -551,11 +557,13 @@ func (a *analyzer) binaryHeaderFindings(ctx context.Context) ([]string, []findin
 		raw, err := a.f.Raw(ctx, a.opts.RepoType, a.opts.RepoID, a.rev, file)
 		if err != nil {
 			if hf.IsNotFound(err) || errors.Is(err, hf.ErrTooLarge) {
+				skipFetched++
 				continue
 			}
 			return analyzed, findings, fmt.Errorf("reading %s: %w", file, err)
 		}
 		if int64(len(raw)) > a.opts.MaxFileBytes || isLFSPointer(raw) {
+			skipFetched++
 			continue
 		}
 		analyzed = append(analyzed, file)
@@ -567,6 +575,20 @@ func (a *analyzer) binaryHeaderFindings(ctx context.Context) ([]string, []findin
 		case ".onnx":
 			findings = append(findings, ScanONNXExternalData(file, raw)...)
 		}
+	}
+	if skipped := skipLFS + skipSize + skipLimit + skipFetched; skipped > 0 {
+		// A weight file that was not header-scanned is unknown, not clean.
+		// Say so explicitly instead of letting silence read as coverage.
+		findings = append(findings, finding.Finding{
+			Rule:     RuleLimit,
+			Severity: finding.SeverityInfo,
+			Title:    "Model weight headers not scanned",
+			Message: fmt.Sprintf("%d Safetensors/GGUF/ONNX file(s) were not header-scanned "+
+				"(Git LFS: %d, over %d-byte limit: %d, over %d-file limit: %d, unreadable or LFS pointer: %d); "+
+				"%d were scanned.",
+				skipped, skipLFS, a.opts.MaxFileBytes, skipSize, a.opts.MaxFiles, skipLimit, skipFetched, len(analyzed)),
+			Remediation: "Do not treat unscanned weight files as clean; inspect them out-of-band if you need assurance.",
+		})
 	}
 	return analyzed, findings, nil
 }

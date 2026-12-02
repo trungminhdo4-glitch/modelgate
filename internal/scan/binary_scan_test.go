@@ -441,6 +441,46 @@ func TestAnalyzeBinaryHeaderScanAndLFSGating(t *testing.T) {
 			t.Errorf("expected rule %s in findings, got %+v", want, res.Findings)
 		}
 	}
+
+	// Skipped weights must be reported as unscanned, never silently omitted.
+	var coverage []finding.Finding
+	for _, fd := range res.Findings {
+		if fd.Rule == RuleLimit && fd.Title == "Model weight headers not scanned" {
+			coverage = append(coverage, fd)
+		}
+	}
+	if len(coverage) != 1 {
+		t.Fatalf("expected exactly one weight coverage finding, got %+v", coverage)
+	}
+	msg := coverage[0].Message
+	for _, want := range []string{"2 Safetensors/GGUF/ONNX file(s) were not header-scanned", "Git LFS: 1", "limit: 1", "3 were scanned"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("coverage message %q missing %q", msg, want)
+		}
+	}
+}
+
+func TestAnalyzeBinaryHeaderScanFullCoverageHasNoCoverageFinding(t *testing.T) {
+	t.Parallel()
+	goodST := buildSafetensors(`{"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}`, 4)
+	srv := synth(t, testserver.Config{
+		ID:       "org/small-model",
+		RepoType: hf.RepoModel,
+		Current:  fixtureRev,
+		Revisions: map[string][]testserver.File{fixtureRev: {
+			{Path: "config.json", Content: []byte(`{"model_type":"llama"}`)},
+			{Path: "small.safetensors", Content: goodST},
+		}},
+	})
+	res, err := Analyze(context.Background(), fetcher(t, srv), Options{RepoID: "org/small-model"})
+	if err != nil {
+		t.Fatalf("Analyze: %v", err)
+	}
+	for _, fd := range res.Findings {
+		if fd.Title == "Model weight headers not scanned" {
+			t.Fatalf("fully scanned repo must not report a coverage gap: %+v", fd)
+		}
+	}
 }
 
 // --- Fuzz tests (prove zero panics / OOMs on arbitrary bytes) ---
