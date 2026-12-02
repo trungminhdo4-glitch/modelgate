@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -414,4 +415,52 @@ func FuzzParseTree(f *testing.F) {
 			}
 		}
 	})
+}
+
+func TestCrossOriginRedirectBlocked(t *testing.T) {
+	t.Parallel()
+	var bCalled int32
+	b := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&bCalled, 1)
+		_, _ = w.Write([]byte("{}"))
+	}))
+	defer b.Close()
+	a := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, b.URL, http.StatusFound)
+	}))
+	defer a.Close()
+	c, err := NewClient(a.URL, time.Second)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	if _, _, err := c.get(context.Background(), a.URL+"/x", maxRawBody); err == nil {
+		t.Fatal("expected cross-origin redirect to be blocked")
+	}
+	if atomic.LoadInt32(&bCalled) != 0 {
+		t.Fatal("cross-origin redirect target must never be called")
+	}
+}
+
+func TestSameOriginRedirectFollowed(t *testing.T) {
+	t.Parallel()
+	var s *httptest.Server
+	s = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redirect" {
+			http.Redirect(w, r, s.URL+"/final", http.StatusFound)
+			return
+		}
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer s.Close()
+	c, err := NewClient(s.URL, time.Second)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	body, _, err := c.get(context.Background(), s.URL+"/redirect", maxRawBody)
+	if err != nil {
+		t.Fatalf("same-origin redirect should be followed: %v", err)
+	}
+	if string(body) != "ok" {
+		t.Fatalf("unexpected body %q", body)
+	}
 }
