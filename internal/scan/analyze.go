@@ -251,6 +251,7 @@ func (a *analyzer) run(ctx context.Context) (files []string, findings []finding.
 		cfg  *ModelConfig
 	}
 	sources := []mapSource{{"config.json", cfg}}
+	var tokenizerCfg *ModelConfig
 	if a.opts.RepoType != hf.RepoDataset {
 		for _, name := range auxAutoMapConfigs {
 			aux, auxFindings, err := a.loadConfig(ctx, name)
@@ -259,7 +260,16 @@ func (a *analyzer) run(ctx context.Context) (files []string, findings []finding.
 			}
 			findings = append(findings, auxFindings...)
 			sources = append(sources, mapSource{name, aux})
+			if name == "tokenizer_config.json" {
+				tokenizerCfg = aux
+			}
 		}
+		tmplFiles, tmplFindings, err := a.chatTemplateFindings(ctx, tokenizerCfg)
+		if err != nil {
+			return nil, nil, trust, nil, err
+		}
+		files = append(files, tmplFiles...)
+		findings = append(findings, tmplFindings...)
 	}
 
 	if a.opts.RepoType == hf.RepoDataset {
