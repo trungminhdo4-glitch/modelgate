@@ -215,6 +215,9 @@ func ScanGGUFHeaderPrefix(file string, prefix []byte) (findings []finding.Findin
 }
 
 func scanGGUF(file string, header []byte, prefix bool) ([]finding.Finding, bool) {
+	if spoof := DetectFormatSpoof(file, header, -1); spoof != nil {
+		return []finding.Finding{*spoof}, false
+	}
 	if len(header) < ggufMinHeaderSize {
 		if prefix {
 			return nil, true

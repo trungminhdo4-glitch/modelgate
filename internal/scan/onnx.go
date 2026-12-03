@@ -79,6 +79,9 @@ type onnxScanner struct {
 // location entry that uses path traversal, absolute paths, drive letters,
 // backslashes, or NUL bytes.
 func ScanONNXExternalData(file string, data []byte) []finding.Finding {
+	if spoof := DetectFormatSpoof(file, data, int64(len(data))); spoof != nil {
+		return []finding.Finding{*spoof}
+	}
 	s := &onnxScanner{file: file}
 	s.scanModel(data, 0)
 	return s.findings
