@@ -19,7 +19,15 @@ Please include:
 
 * any path that makes ModelGate execute, import, or evaluate code,
 * any write to disk or network request other than the documented opt-in
-  `--out` / `--sbom` files and outbound GET to `--api-url`,
+  `--out` / `--sbom` files and outbound GET to `--api-url`.
+  Cross-origin HTTP redirects are blocked: only same-origin redirects
+  under `--api-url`, capped, no userinfo; a redirect to another host is a
+  vulnerability. One documented exception: when `--api-url` is the public
+  Hub (`https://huggingface.co`), the bounded byte-range read of a weight
+  file header (at most 16 MiB) may follow the Hub's redirect to its content
+  CDN — HTTPS on port 443, host `hf.co`, `*.hf.co` or `*.huggingface.co`,
+  no userinfo. Any other target, or that hop on any other request, is a
+  vulnerability,
 * secret leakage through reports, logs, or SBOM output,
 * a detection bypass that makes a known-risky pattern report as clean without
   any warning,

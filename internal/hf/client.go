@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -37,6 +38,11 @@ var (
 	ErrInvalidRepoType = errors.New("invalid repository type")
 	// ErrInvalidBaseURL marks a rejected API base URL.
 	ErrInvalidBaseURL = errors.New("invalid api base url")
+	// ErrRangeUnsupported is returned when a server answers a byte-range
+	// request with anything other than exactly the requested bytes: it
+	// ignored the Range header, sent too many or too few bytes, or reported
+	// an inconsistent Content-Range.
+	ErrRangeUnsupported = errors.New("hf: byte range not honoured")
 )
 
 // Response size caps (bytes). They bound memory use on hostile input.
@@ -44,7 +50,13 @@ const (
 	maxMetaBody  = 16 << 20 // 16 MiB for API metadata
 	maxRawBody   = 2 << 20  // 2 MiB for raw files (analysis cap is lower)
 	maxTreePages = 64
+	// MaxRangeBytes is the hard ceiling for one RawRange read, whatever the
+	// caller asks for.
+	MaxRangeBytes = 16 << 20
 )
+
+// maxRedirects bounds redirect chains; only same-origin redirects are followed.
+const maxRedirects = 5
 
 var (
 	repoID         = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*$`)
@@ -145,11 +157,26 @@ type Fetcher interface {
 	Raw(ctx context.Context, repoType, id, rev, path string) ([]byte, error)
 }
 
+// RangeFetcher is implemented by fetchers that can read a bounded byte range
+// of a file's resolved content (Git LFS objects included) without
+// downloading the rest. It is optional: callers type-assert for it and fall
+// back to reporting the file as unscanned when it is missing or fails.
+type RangeFetcher interface {
+	// RawRange returns exactly the bytes [offset, offset+length) of path, or
+	// fewer when the file ends earlier, plus the total file size the server
+	// reported. length must be in (0, MaxRangeBytes].
+	RawRange(ctx context.Context, repoType, id, rev, path string, offset, length int64) (data []byte, total int64, err error)
+}
+
 // Client talks to a Hugging Face-compatible API over GET only.
 type Client struct {
 	base      *url.URL
 	hc        *http.Client
 	userAgent string
+	// rangeRedirect decides whether RawRange may follow a redirect that
+	// leaves the API origin. Nil means never (every other request always
+	// stays same-origin).
+	rangeRedirect func(*url.URL) bool
 }
 
 // NewClient builds a client for baseURL. An empty baseURL selects the public
@@ -165,11 +192,95 @@ func NewClient(baseURL string, timeout time.Duration) (*Client, error) {
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
-	return &Client{
+	c := &Client{
 		base:      base,
 		hc:        &http.Client{Timeout: timeout},
 		userAgent: "modelgate/readonly (+https://github.com/trungminhdo4-glitch/modelgate)",
-	}, nil
+	}
+	// Read-only by construction means exactly one egress host. Go follows up to
+	// 10 redirects (including cross-origin) by default; bound that to a small
+	// cap and reject any redirect that is not same-origin with the API base.
+	c.hc.CheckRedirect = c.checkRedirect
+	if strings.EqualFold(base.Scheme, "https") && strings.EqualFold(base.Hostname(), "huggingface.co") && effectivePort(base) == "443" {
+		c.rangeRedirect = isHubCDN
+	}
+	return c, nil
+}
+
+// isHubCDN reports whether u is a Hugging Face content host that the public
+// Hub redirects /resolve/ requests for Git LFS and Xet objects to (for
+// example us.aws.cdn.hf.co, cas-bridge.xethub.hf.co, cdn-lfs.huggingface.co):
+// HTTPS on port 443, no userinfo, host hf.co or *.hf.co or *.huggingface.co.
+// Only RawRange consults it, and only when the API base is the public Hub.
+func isHubCDN(u *url.URL) bool {
+	if u == nil || u.User != nil || !strings.EqualFold(u.Scheme, "https") || effectivePort(u) != "443" {
+		return false
+	}
+	h := strings.ToLower(u.Hostname())
+	return h == "hf.co" || strings.HasSuffix(h, ".hf.co") || strings.HasSuffix(h, ".huggingface.co")
+}
+
+// checkRangeRedirect is checkRedirect for RawRange: same-origin hops are
+// allowed as everywhere, and off-origin hops only when rangeRedirect
+// accepts the target. The redirect cap and userinfo ban still apply.
+func (c *Client) checkRangeRedirect(req *http.Request, via []*http.Request) error {
+	err := c.checkRedirect(req, via)
+	if err == nil || len(via) >= maxRedirects || req.URL.User != nil {
+		return err
+	}
+	if c.rangeRedirect != nil && c.rangeRedirect(req.URL) {
+		return nil
+	}
+	return err
+}
+
+// checkRedirect rejects redirects that leave the API base origin (scheme,
+// host, port), carry userinfo, or exceed the redirect cap. Combined with
+// GET-only requests, a hostile or misbehaving server cannot pivot the client
+// to another host or re-disclose a different source.
+func (c *Client) checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= maxRedirects {
+		return fmt.Errorf("hf: stopped after %d redirects", maxRedirects)
+	}
+	if len(via) == 0 {
+		return nil
+	}
+	target := req.URL
+	if target.User != nil {
+		return fmt.Errorf("hf: redirect to %q: userinfo not allowed", target.Redacted())
+	}
+	if !sameOrigin(c.base, target) {
+		return fmt.Errorf("hf: cross-origin redirect to %q blocked", target.Redacted())
+	}
+	return nil
+}
+
+// sameOrigin reports whether a and b share scheme, host and effective port.
+func sameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if !strings.EqualFold(a.Scheme, b.Scheme) {
+		return false
+	}
+	if !strings.EqualFold(a.Hostname(), b.Hostname()) {
+		return false
+	}
+	return effectivePort(a) == effectivePort(b)
+}
+
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
 }
 
 // HTTPError reports a non-2xx response.
@@ -459,4 +570,113 @@ func (c *Client) Raw(ctx context.Context, repoType, id, rev, path string) ([]byt
 	u := c.base.String() + root + "/" + escapeID(id) + "/raw/" + escapeRev(rev) + "/" + escapePath(path)
 	body, _, err := c.get(ctx, u, maxRawBody)
 	return body, err
+}
+
+// RawRange reads bytes [offset, offset+length) of one repository file at a
+// revision through the /resolve/ endpoint, which serves the real content of
+// Git LFS objects. It sends a single-range GET and accepts only a 206 whose
+// Content-Range and body match the request exactly; a server that ignores
+// Range (200) is cut off after the cap and reported as ErrRangeUnsupported,
+// so the full object is never downloaded. Redirects must stay same-origin,
+// except that with the public Hub as API base a hop to a Hugging Face CDN
+// host (isHubCDN) is allowed for this request only.
+func (c *Client) RawRange(ctx context.Context, repoType, id, rev, path string, offset, length int64) ([]byte, int64, error) {
+	if err := ValidateRepoType(repoType); err != nil {
+		return nil, 0, err
+	}
+	if err := ValidateRepoID(id); err != nil {
+		return nil, 0, err
+	}
+	if err := ValidateRevision(rev); err != nil {
+		return nil, 0, err
+	}
+	if err := validateFilePath(path); err != nil {
+		return nil, 0, err
+	}
+	if offset < 0 || length <= 0 || length > MaxRangeBytes {
+		return nil, 0, fmt.Errorf("hf: invalid byte range offset=%d length=%d", offset, length)
+	}
+	root, err := repoRoot(repoType)
+	if err != nil {
+		return nil, 0, err
+	}
+	u := c.base.String() + root + "/" + escapeID(id) + "/resolve/" + escapeRev(rev) + "/" + escapePath(path)
+	last := offset + length - 1
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("User-Agent", c.userAgent)
+	req.Header.Set("Accept", "*/*")
+	// identity: a compressed body would make byte offsets meaningless.
+	req.Header.Set("Accept-Encoding", "identity")
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, last))
+	// The public Hub serves LFS content from its CDN after a 302; only this
+	// bounded GET may follow that hop (see isHubCDN).
+	hc := *c.hc
+	hc.CheckRedirect = c.checkRangeRedirect
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, 0, fmt.Errorf("hf: GET %s: %w", u, err)
+	}
+	// Closing without draining drops the connection, so an ignored Range
+	// never turns into a full download.
+	defer resp.Body.Close()
+	switch {
+	case resp.StatusCode == http.StatusNotFound:
+		return nil, 0, fmt.Errorf("%w: GET %s", ErrNotFound, u)
+	case resp.StatusCode == http.StatusOK:
+		return nil, 0, fmt.Errorf("%w: GET %s answered 200 instead of 206", ErrRangeUnsupported, u)
+	case resp.StatusCode != http.StatusPartialContent:
+		return nil, 0, &HTTPError{StatusCode: resp.StatusCode, URL: u}
+	}
+	if ce := resp.Header.Get("Content-Encoding"); ce != "" && !strings.EqualFold(ce, "identity") {
+		return nil, 0, fmt.Errorf("%w: GET %s: content-encoding %q", ErrRangeUnsupported, u, ce)
+	}
+	start, end, total, ok := parseContentRange(resp.Header.Get("Content-Range"))
+	// The server may shorten the range only where the file ends.
+	if !ok || start != offset || end > last || (end < last && end != total-1) {
+		return nil, 0, fmt.Errorf("%w: GET %s: content-range %q for bytes=%d-%d",
+			ErrRangeUnsupported, u, resp.Header.Get("Content-Range"), offset, last)
+	}
+	want := end - start + 1
+	body, err := io.ReadAll(io.LimitReader(resp.Body, want+1))
+	if err != nil {
+		return nil, 0, fmt.Errorf("hf: reading %s: %w", u, err)
+	}
+	if int64(len(body)) != want {
+		return nil, 0, fmt.Errorf("%w: GET %s: got %d byte(s), content-range promised %d",
+			ErrRangeUnsupported, u, len(body), want)
+	}
+	return body, total, nil
+}
+
+// parseContentRange parses "bytes start-end/total" with a known total.
+func parseContentRange(v string) (start, end, total int64, ok bool) {
+	rest, found := strings.CutPrefix(strings.TrimSpace(v), "bytes ")
+	if !found {
+		return 0, 0, 0, false
+	}
+	span, size, found := strings.Cut(rest, "/")
+	if !found {
+		return 0, 0, 0, false
+	}
+	a, b, found := strings.Cut(span, "-")
+	if !found {
+		return 0, 0, 0, false
+	}
+	var err error
+	if start, err = strconv.ParseInt(a, 10, 64); err != nil {
+		return 0, 0, 0, false
+	}
+	if end, err = strconv.ParseInt(b, 10, 64); err != nil {
+		return 0, 0, 0, false
+	}
+	if total, err = strconv.ParseInt(size, 10, 64); err != nil {
+		return 0, 0, 0, false
+	}
+	if start < 0 || end < start || total <= end {
+		return 0, 0, 0, false
+	}
+	return start, end, total, true
 }

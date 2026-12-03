@@ -15,9 +15,25 @@ signing and support policy.
   may use pickle serialization, including standard PyTorch weight shards. No
   weight contents are downloaded or deserialized. Notices use low severity and
   flow through the existing reports and pin comparisons.
+* Info-level `MG-LIMIT-001` coverage notice when Safetensors, GGUF, or ONNX
+  files are not header-scanned (Git LFS, size limit, file limit, or unreadable),
+  with counts per reason. Unscanned weights are no longer silently omitted.
+* Bounded byte-range header scans for Git LFS and oversized Safetensors and
+  GGUF files (`MG-ST-001`, `MG-GGUF-001`, `MG-TMPL-001`): the 8-byte prefix plus
+  the declared JSON header, or the GGUF KV section in doubling chunks from 1 MiB, at most
+  16 MiB per file and 64 MiB per revision. Only exact `206` answers that match
+  the tree size count; an ignored, truncated, oversized or size-inconsistent
+  answer, a cross-origin redirect, or a header past the cap leaves the file in
+  the `MG-LIMIT-001` coverage notice. Large ONNX files are not range-scanned:
+  ONNX has no bounded header that could show `external_data` is absent.
 
 ### Security
 
+* `internal/hf`: with the public Hub as `--api-url`, the byte-range header
+  read (only that request) may follow the Hub's 302 to its content CDN:
+  HTTPS, port 443, host `hf.co`, `*.hf.co` or `*.huggingface.co`, no
+  userinfo, redirect cap unchanged. Every other request, and every other
+  `--api-url`, stays strictly same-origin. Documented in SECURITY.md.
 * `MG-DESER-001` covers the whole pickle family and other code-executing
   loaders, not just `pickle.load(s)`, `marshal.loads` and `shelve.open`:
   `marshal.load`, `dill`, `cloudpickle`, `joblib.load`, `jsonpickle.decode`,
@@ -73,6 +89,12 @@ signing and support policy.
 
 ### Changed
 
+* `internal/hf`: the read-only client no longer follows arbitrary HTTP
+  redirects. `CheckRedirect` allows at most 5 redirects and only
+  same-origin redirects (identical scheme, host and effective port vs. the
+  `--api-url` base; no userinfo in the target). A cross-origin redirect
+  fails closed and the other host is never contacted, restoring the
+  documented "only outbound GET to `--api-url`" guarantee.
 * Support window (README, RELEASING) is now explicitly **best effort** - an
   intention of a non-commercial project, not a binding commitment or SLA.
 * Repository initialization and bootstrap are documented as a command set

@@ -27,6 +27,9 @@ type ModelConfig struct {
 	// CustomPipelines maps a pipeline task to its definition; the "impl"
 	// class is imported by pipeline(..., trust_remote_code=True).
 	CustomPipelines map[string]any `json:"custom_pipelines"`
+	// ChatTemplate holds a Jinja2 string or a list of {name, template} entries
+	// in tokenizer_config.json.
+	ChatTemplate any `json:"chat_template"`
 }
 
 // PipelineEntries returns one entry per custom_pipelines task, sorted by
