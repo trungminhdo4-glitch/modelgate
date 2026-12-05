@@ -273,12 +273,20 @@ func (a *analyzer) run(ctx context.Context) (files []string, findings []finding.
 		findings = append(findings, tmplFindings...)
 	}
 
-	binFiles, binFindings, err := a.binaryHeaderFindings(ctx)
+	rangeBudget := int64(maxRangeBudgetBytes)
+	binFiles, binFindings, err := a.binaryHeaderFindings(ctx, &rangeBudget)
 	if err != nil {
 		return nil, nil, trust, nil, err
 	}
 	files = append(files, binFiles...)
 	findings = append(findings, binFindings...)
+
+	contFiles, contFindings, err := a.containerFindings(ctx, &rangeBudget)
+	if err != nil {
+		return nil, nil, trust, nil, err
+	}
+	files = append(files, contFiles...)
+	findings = append(findings, contFindings...)
 
 	if a.opts.RepoType == hf.RepoDataset {
 		targets, trust.DatasetScripts = a.datasetScripts()
@@ -553,7 +561,7 @@ func (c weightCoverage) skipped() int {
 // LFS objects are never downloaded: when the fetcher supports byte ranges,
 // Safetensors and GGUF headers are read with bounded range requests; anything
 // that cannot be covered that way is counted in the coverage notice.
-func (a *analyzer) binaryHeaderFindings(ctx context.Context) ([]string, []finding.Finding, error) {
+func (a *analyzer) binaryHeaderFindings(ctx context.Context, budget *int64) ([]string, []finding.Finding, error) {
 	rf, canRange := a.f.(hf.RangeFetcher)
 	var cov weightCoverage
 	var candidates, ranged []string
@@ -618,7 +626,6 @@ func (a *analyzer) binaryHeaderFindings(ctx context.Context) ([]string, []findin
 		}
 	}
 
-	budget := int64(maxRangeBudgetBytes)
 	for _, file := range ranged {
 		entry := a.fileIndex[file]
 		size := entry.Size
@@ -629,9 +636,9 @@ func (a *analyzer) binaryHeaderFindings(ctx context.Context) ([]string, []findin
 		var outcome rangeOutcome
 		var err error
 		if strings.ToLower(pathpkg.Ext(file)) == ".safetensors" {
-			fs, outcome, err = a.rangeSafetensors(ctx, rf, file, size, &budget)
+			fs, outcome, err = a.rangeSafetensors(ctx, rf, file, size, budget)
 		} else {
-			fs, outcome, err = a.rangeGGUF(ctx, rf, file, size, &budget)
+			fs, outcome, err = a.rangeGGUF(ctx, rf, file, size, budget)
 		}
 		if err != nil {
 			return analyzed, findings, err

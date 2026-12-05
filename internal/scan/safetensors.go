@@ -58,6 +58,9 @@ func stFinding(file string, sev finding.Severity, title, msg, evidence string) f
 // against totalFileSize when totalFileSize >= 0. Pass totalFileSize < 0 when
 // only a header prefix is available and total file size is unknown.
 func ScanSafetensorsHeader(file string, header []byte, totalFileSize int64) []finding.Finding {
+	if spoof := DetectFormatSpoof(file, header, totalFileSize); spoof != nil {
+		return []finding.Finding{*spoof}
+	}
 	if len(header) < 8 {
 		return []finding.Finding{stFinding(
 			file,
