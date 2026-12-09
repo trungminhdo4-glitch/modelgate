@@ -672,3 +672,46 @@ func TestAcceptanceLiveHuggingFace(t *testing.T) {
 		t.Fatalf("known-harmless model exit = %d\nstdout: %s\nstderr: %s", code, out.String(), errBuf.String())
 	}
 }
+
+func TestCheckRejectsNewOutputsThroughDirectoryAlias(t *testing.T) {
+	dir := t.TempDir()
+	realDir := filepath.Join(dir, "real")
+	aliasDir := filepath.Join(dir, "alias")
+	if err := os.Mkdir(realDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realDir, aliasDir); err != nil {
+		t.Skipf("directory symlinks unavailable: %v", err)
+	}
+	path := filepath.Join(realDir, "new.json")
+	alias := filepath.Join(aliasDir, "new.json")
+	app, out, errBuf := newTestApp(t)
+	fetcherCreated := false
+	app.NewFetcher = func(_ string, _ time.Duration) (hf.Fetcher, error) {
+		fetcherCreated = true
+		return nil, errBoom
+	}
+	code := run(t, app, "check", "fixture/benign", "--out", path, "--sbom", alias)
+	if code != ExitError || out.Len() != 0 || !strings.Contains(errBuf.String(), "must use distinct files") {
+		t.Fatalf("exit=%d stdout=%q stderr=%q", code, out, errBuf)
+	}
+	if fetcherCreated {
+		t.Fatal("aliased outputs reached fetcher creation")
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("shared output should not exist: %v", err)
+	}
+	if sameOutputFile(path, filepath.Join(aliasDir, "different.json")) {
+		t.Fatal("different names in the aliased directory must remain distinct")
+	}
+}
+
+func TestSameOutputFileKeepsDistinctNewDestinations(t *testing.T) {
+	dir := t.TempDir()
+	otherDir := t.TempDir()
+	for _, other := range []string{filepath.Join(dir, "different.json"), filepath.Join(otherDir, "report.json")} {
+		if sameOutputFile(filepath.Join(dir, "report.json"), other) {
+			t.Errorf("distinct new destination treated as shared: %s", other)
+		}
+	}
+}
