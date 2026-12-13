@@ -306,3 +306,28 @@ func TestNilResult(t *testing.T) {
 		t.Fatal("nil result must give nil coverage")
 	}
 }
+
+// A ZIP-backed container that the container scanner actually opened must not be
+// reported as "content is not inspected" (it was, in part) nor as "full" (only
+// entry metadata and selected members are read). One that was not opened keeps
+// its unsupported / not_checked status.
+func TestInspectedZipContainersArePartialNotUnsupported(t *testing.T) {
+	res := &Result{
+		Tree: []hf.TreeEntry{
+			{Type: "file", Path: "model.keras"},
+			{Type: "file", Path: "arrays.npz"},
+			{Type: "file", Path: "bundle.zip"},
+			{Type: "file", Path: "big.keras"},
+		},
+		AnalyzedFiles: []string{"model.keras", "arrays.npz", "bundle.zip"},
+	}
+	arts := artByPath(ComputeCoverage(res).Artifacts)
+	for _, p := range []string{"model.keras", "arrays.npz", "bundle.zip"} {
+		if arts[p].Status != CovPartial {
+			t.Errorf("%s: want partial, got %+v", p, arts[p])
+		}
+	}
+	if arts["big.keras"].Status != CovUnsupported {
+		t.Errorf("big.keras (not opened): want unsupported, got %+v", arts["big.keras"])
+	}
+}

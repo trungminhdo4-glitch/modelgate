@@ -237,6 +237,16 @@ func classifyArtifact(p string, res *Result, analyzed, targets map[string]bool, 
 	case strings.HasSuffix(lower, ".jinja"):
 		a.Status = CovNotChecked
 		a.Reason = "Jinja2 template file was not inspected (nested path, oversized, or skipped by limit)"
+	case analyzed[p] && isZipContainerExt(strings.ToLower(path.Ext(p))):
+		// Opened by containerFindings: entry metadata and selected members
+		// (Keras config.json, MAR manifest, .py/.jinja/.safetensors/.onnx) were
+		// read; other member payloads (arrays, pickles, HDF5 weights) were not.
+		a.Status = CovPartial
+		a.Rules = []string{RuleArchiveNested}
+		a.Reason = "ZIP container entry metadata and selected members inspected; other member payloads are not inspected"
+		if f, note, ok := detectUnsupportedModelFormat(p); ok {
+			a.Format, a.RiskNote = f, note
+		}
 	default:
 		if f, note, ok := detectUnsupportedModelFormat(p); ok {
 			a.Status, a.Format, a.RiskNote = CovUnsupported, f, note
