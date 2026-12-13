@@ -71,16 +71,18 @@ func (o *Options) withDefaults() {
 
 // Result is the complete outcome of one read-only analysis run.
 type Result struct {
-	RepoType       string            `json:"repo_type"`
-	RepoID         string            `json:"repo_id"`
-	Revision       string            `json:"revision"`
-	PinnedRevision string            `json:"pinned_revision,omitempty"`
-	Tree           []hf.TreeEntry    `json:"-"`
-	AnalyzedFiles  []string          `json:"analyzed_files"`
-	AutoMapTargets []string          `json:"auto_map_targets,omitempty"`
-	Trust          TrustAssessment   `json:"trust_remote_code"`
-	Findings       []finding.Finding `json:"findings"`
-	Delta          *pin.Delta        `json:"delta,omitempty"`
+	RepoType       string                   `json:"repo_type"`
+	RepoID         string                   `json:"repo_id"`
+	Revision       string                   `json:"revision"`
+	PinnedRevision string                   `json:"pinned_revision,omitempty"`
+	Tree           []hf.TreeEntry           `json:"-"`
+	WeightOutcomes map[string]WeightOutcome `json:"-"`
+	AnalyzedFiles  []string                 `json:"analyzed_files"`
+	AutoMapTargets []string                 `json:"auto_map_targets,omitempty"`
+	Trust          TrustAssessment          `json:"trust_remote_code"`
+	Coverage       Coverage                 `json:"scan_coverage"`
+	Findings       []finding.Finding        `json:"findings"`
+	Delta          *pin.Delta               `json:"delta,omitempty"`
 }
 
 // Analyze performs a full, read-only supply-chain check of one repository.
@@ -125,7 +127,7 @@ func Analyze(ctx context.Context, f hf.Fetcher, opts Options) (*Result, error) {
 	}
 
 	current := newAnalyzer(f, opts, rev, tree)
-	files, findings, trust, targets, err := current.run(ctx)
+	files, findings, trust, targets, weights, err := current.run(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -136,6 +138,7 @@ func Analyze(ctx context.Context, f hf.Fetcher, opts Options) (*Result, error) {
 		Revision:       rev,
 		PinnedRevision: opts.Pin,
 		Tree:           tree,
+		WeightOutcomes: weights,
 		AnalyzedFiles:  files,
 		AutoMapTargets: targets,
 		Trust:          trust,
@@ -152,6 +155,7 @@ func Analyze(ctx context.Context, f hf.Fetcher, opts Options) (*Result, error) {
 	}
 
 	finding.SortFindings(res.Findings)
+	res.Coverage = ComputeCoverage(res)
 	return res, nil
 }
 
@@ -184,7 +188,7 @@ func checkPin(ctx context.Context, f hf.Fetcher, opts Options, rev string, tree 
 	}
 
 	pinned := newAnalyzer(f, opts, opts.Pin, pinnedTree)
-	_, pinnedFindings, _, _, err := pinned.run(ctx)
+	_, pinnedFindings, _, _, _, err := pinned.run(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("analyzing pinned revision %s: %w", opts.Pin, err)
 	}
@@ -237,10 +241,10 @@ func newAnalyzer(f hf.Fetcher, opts Options, rev string, tree []hf.TreeEntry) *a
 }
 
 // run analyzes one revision: config, auto_map targets, dataset scripts, card.
-func (a *analyzer) run(ctx context.Context) (files []string, findings []finding.Finding, trust TrustAssessment, targets []string, err error) {
+func (a *analyzer) run(ctx context.Context) (files []string, findings []finding.Finding, trust TrustAssessment, targets []string, weights map[string]WeightOutcome, err error) {
 	cfg, cfgFindings, err := a.loadConfig(ctx, "config.json")
 	if err != nil {
-		return nil, nil, trust, nil, err
+		return nil, nil, trust, nil, nil, err
 	}
 	findings = append(findings, cfgFindings...)
 	findings = append(findings, a.checkpointFormatFindings()...)
@@ -257,7 +261,7 @@ func (a *analyzer) run(ctx context.Context) (files []string, findings []finding.
 		for _, name := range auxAutoMapConfigs {
 			aux, auxFindings, err := a.loadConfig(ctx, name)
 			if err != nil {
-				return nil, nil, trust, nil, err
+				return nil, nil, trust, nil, nil, err
 			}
 			findings = append(findings, auxFindings...)
 			sources = append(sources, mapSource{name, aux})
@@ -267,23 +271,24 @@ func (a *analyzer) run(ctx context.Context) (files []string, findings []finding.
 		}
 		tmplFiles, tmplFindings, err := a.chatTemplateFindings(ctx, tokenizerCfg)
 		if err != nil {
-			return nil, nil, trust, nil, err
+			return nil, nil, trust, nil, nil, err
 		}
 		files = append(files, tmplFiles...)
 		findings = append(findings, tmplFindings...)
 	}
 
 	rangeBudget := int64(maxRangeBudgetBytes)
-	binFiles, binFindings, err := a.binaryHeaderFindings(ctx, &rangeBudget)
+	binFiles, binFindings, binWeights, err := a.binaryHeaderFindings(ctx, &rangeBudget)
 	if err != nil {
-		return nil, nil, trust, nil, err
+		return nil, nil, trust, nil, nil, err
 	}
 	files = append(files, binFiles...)
 	findings = append(findings, binFindings...)
+	weights = binWeights
 
 	contFiles, contFindings, err := a.containerFindings(ctx, &rangeBudget)
 	if err != nil {
-		return nil, nil, trust, nil, err
+		return nil, nil, trust, nil, nil, err
 	}
 	files = append(files, contFiles...)
 	findings = append(findings, contFindings...)
@@ -360,7 +365,7 @@ func (a *analyzer) run(ctx context.Context) (files []string, findings []finding.
 			if errors.As(rerr, &se) {
 				findings = append(findings, se.f)
 			} else if !hf.IsNotFound(rerr) {
-				return nil, nil, trust, nil, rerr
+				return nil, nil, trust, nil, nil, rerr
 			}
 		}
 	}
@@ -382,7 +387,7 @@ func (a *analyzer) run(ctx context.Context) (files []string, findings []finding.
 				findings = append(findings, se.f)
 				continue
 			}
-			return nil, nil, trust, nil, ferr
+			return nil, nil, trust, nil, nil, ferr
 		}
 		files = append(files, path)
 		findings = append(findings, analyzed...)
@@ -405,7 +410,7 @@ func (a *analyzer) run(ctx context.Context) (files []string, findings []finding.
 			targets = targets[:a.opts.MaxFiles]
 		}
 	}
-	return files, findings, trust, targets, nil
+	return files, findings, trust, targets, weights, nil
 }
 
 // Relative imports as transformers' trust_remote_code loader detects them
@@ -561,14 +566,21 @@ func (c weightCoverage) skipped() int {
 // LFS objects are never downloaded: when the fetcher supports byte ranges,
 // Safetensors and GGUF headers are read with bounded range requests; anything
 // that cannot be covered that way is counted in the coverage notice.
-func (a *analyzer) binaryHeaderFindings(ctx context.Context, budget *int64) ([]string, []finding.Finding, error) {
+func (a *analyzer) binaryHeaderFindings(ctx context.Context, budget *int64) ([]string, []finding.Finding, map[string]WeightOutcome, error) {
 	rf, canRange := a.f.(hf.RangeFetcher)
 	var cov weightCoverage
+	outcomes := map[string]WeightOutcome{}
 	var candidates, ranged []string
 	for p, entry := range a.fileIndex {
 		ext := strings.ToLower(pathpkg.Ext(p))
+		var format string
 		switch ext {
-		case ".safetensors", ".gguf", ".onnx":
+		case ".safetensors":
+			format = "safetensors"
+		case ".gguf":
+			format = "gguf"
+		case ".onnx":
+			format = "onnx"
 		default:
 			continue
 		}
@@ -578,24 +590,53 @@ func (a *analyzer) binaryHeaderFindings(ctx context.Context, budget *int64) ([]s
 			candidates = append(candidates, p)
 		case !canRange && entry.LFS != nil:
 			cov.lfs++
+			outcomes[p] = WeightOutcome{
+				Status: CovNotChecked,
+				Format: format,
+				Reason: "Git LFS weight file not inspected (fetcher does not support byte-range reads)",
+			}
 		case !canRange:
 			cov.size++
+			outcomes[p] = WeightOutcome{
+				Status: CovNotChecked,
+				Format: format,
+				Reason: "weight file exceeds size limit and fetcher does not support byte-range reads",
+			}
 		case ext == ".onnx":
 			// ONNX is one protobuf message without a header or index:
 			// external_data entries may sit anywhere in the graph, so no
 			// bounded prefix can show they are absent.
 			cov.onnx++
+			outcomes[p] = WeightOutcome{
+				Status: CovNotChecked,
+				Format: format,
+				Reason: "large ONNX protobuf has no bounded header for byte-range inspection",
+			}
 		default:
 			ranged = append(ranged, p)
 		}
 	}
 	sort.Strings(candidates)
 	if len(candidates) > a.opts.MaxFiles {
+		for _, p := range candidates[a.opts.MaxFiles:] {
+			outcomes[p] = WeightOutcome{
+				Status: CovNotChecked,
+				Format: weightFormatName(p),
+				Reason: "weight file skipped by analysis file limit",
+			}
+		}
 		cov.limit += len(candidates) - a.opts.MaxFiles
 		candidates = candidates[:a.opts.MaxFiles]
 	}
 	sort.Strings(ranged)
 	if len(ranged) > a.opts.MaxFiles {
+		for _, p := range ranged[a.opts.MaxFiles:] {
+			outcomes[p] = WeightOutcome{
+				Status: CovNotChecked,
+				Format: weightFormatName(p),
+				Reason: "weight file skipped by analysis file limit",
+			}
+		}
 		cov.limit += len(ranged) - a.opts.MaxFiles
 		ranged = ranged[:a.opts.MaxFiles]
 	}
@@ -603,26 +644,55 @@ func (a *analyzer) binaryHeaderFindings(ctx context.Context, budget *int64) ([]s
 	var analyzed []string
 	var findings []finding.Finding
 	for _, file := range candidates {
+		format := weightFormatName(file)
 		raw, err := a.f.Raw(ctx, a.opts.RepoType, a.opts.RepoID, a.rev, file)
 		if err != nil {
 			if hf.IsNotFound(err) || errors.Is(err, hf.ErrTooLarge) {
 				cov.fetched++
+				outcomes[file] = WeightOutcome{
+					Status: CovFailed,
+					Format: format,
+					Reason: "weight file could not be fetched for header inspection (not found or too large)",
+				}
 				continue
 			}
-			return analyzed, findings, fmt.Errorf("reading %s: %w", file, err)
+			return analyzed, findings, outcomes, fmt.Errorf("reading %s: %w", file, err)
 		}
 		if int64(len(raw)) > a.opts.MaxFileBytes || isLFSPointer(raw) {
 			cov.fetched++
+			outcomes[file] = WeightOutcome{
+				Status: CovFailed,
+				Format: format,
+				Reason: "weight file could not be inspected (exceeded size limit or unexpected Git LFS pointer)",
+			}
 			continue
 		}
 		analyzed = append(analyzed, file)
 		switch strings.ToLower(pathpkg.Ext(file)) {
 		case ".safetensors":
 			findings = append(findings, ScanSafetensorsHeader(file, raw, int64(len(raw)))...)
+			outcomes[file] = WeightOutcome{
+				Status: CovHeaderInspected,
+				Format: format,
+				Reason: "Safetensors header inspected; tensor payload bytes are not inspected",
+				Rules:  []string{"weight_headers"},
+			}
 		case ".gguf":
 			findings = append(findings, ScanGGUFHeader(file, raw)...)
+			outcomes[file] = WeightOutcome{
+				Status: CovHeaderInspected,
+				Format: format,
+				Reason: "GGUF header and metadata KV section inspected; tensor payload bytes are not inspected",
+				Rules:  []string{"weight_headers"},
+			}
 		case ".onnx":
 			findings = append(findings, ScanONNXExternalData(file, raw)...)
+			outcomes[file] = WeightOutcome{
+				Status: CovFull,
+				Format: format,
+				Reason: "ONNX protobuf scanned for external_data references within defined scope",
+				Rules:  []string{"weight_headers"},
+			}
 		}
 	}
 
@@ -632,6 +702,7 @@ func (a *analyzer) binaryHeaderFindings(ctx context.Context, budget *int64) ([]s
 		if entry.LFS != nil {
 			size = entry.LFS.Size
 		}
+		format := weightFormatName(file)
 		var fs []finding.Finding
 		var outcome rangeOutcome
 		var err error
@@ -641,7 +712,7 @@ func (a *analyzer) binaryHeaderFindings(ctx context.Context, budget *int64) ([]s
 			fs, outcome, err = a.rangeGGUF(ctx, rf, file, size, budget)
 		}
 		if err != nil {
-			return analyzed, findings, err
+			return analyzed, findings, outcomes, err
 		}
 		// Positive findings stand even when coverage was partial.
 		findings = append(findings, fs...)
@@ -649,12 +720,43 @@ func (a *analyzer) binaryHeaderFindings(ctx context.Context, budget *int64) ([]s
 		case rangeScanned:
 			analyzed = append(analyzed, file)
 			cov.ranged++
+			if format == "safetensors" {
+				outcomes[file] = WeightOutcome{
+					Status: CovHeaderInspected,
+					Format: format,
+					Reason: "Safetensors header inspected via bounded byte-range read; tensor payload bytes are not inspected",
+					Rules:  []string{"weight_headers"},
+				}
+			} else {
+				outcomes[file] = WeightOutcome{
+					Status: CovHeaderInspected,
+					Format: format,
+					Reason: "GGUF header and metadata KV section inspected via bounded byte-range read; tensor payload bytes are not inspected",
+					Rules:  []string{"weight_headers"},
+				}
+			}
 		case rangeFailed:
 			cov.rangeFailed++
+			outcomes[file] = WeightOutcome{
+				Status: CovFailed,
+				Format: format,
+				Reason: "bounded byte-range header read failed (refused, truncated, or size mismatch)",
+			}
 		case rangeOverCap:
 			cov.cap++
+			outcomes[file] = WeightOutcome{
+				Status: CovPartial,
+				Format: format,
+				Reason: "weight header exceeded the bounded byte-range cap; only the verified prefix was inspected",
+				Rules:  []string{"weight_headers"},
+			}
 		case rangeOverBudget:
 			cov.budget++
+			outcomes[file] = WeightOutcome{
+				Status: CovNotChecked,
+				Format: format,
+				Reason: "bounded byte-range budget exhausted before header inspection",
+			}
 		}
 	}
 	cov.scanned = len(analyzed)
@@ -677,7 +779,7 @@ func (a *analyzer) binaryHeaderFindings(ctx context.Context, budget *int64) ([]s
 			Remediation: "Do not treat unscanned weight files as clean; inspect them out-of-band if you need assurance.",
 		})
 	}
-	return analyzed, findings, nil
+	return analyzed, findings, outcomes, nil
 }
 
 type rangeOutcome int
