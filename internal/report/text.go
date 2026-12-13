@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/trungminhdo4-glitch/modelgate/internal/finding"
+	"github.com/trungminhdo4-glitch/modelgate/internal/scan"
 )
 
 // Text renders the human-readable report. Findings are grouped by severity,
@@ -26,9 +27,23 @@ func (r *Report) Text(w io.Writer) error {
 	b.WriteString("\n")
 	fmt.Fprintf(&b, "trust_remote_code: config=%t auto_map=%d card_mentions=%d\n",
 		r.Trust.ConfigFlag, r.Trust.AutoMapCount, r.Trust.CardMentions)
+	if c := r.Analysis.ScanCoverage; c != nil && c.StatusCounts != nil {
+		fmt.Fprintf(&b, "Coverage   : complete=%t (supported scope) — full=%d header_inspected=%d partial=%d unsupported=%d not_checked=%d failed=%d unknown=%d\n",
+			c.Complete, c.StatusCounts[scan.CovFull], c.StatusCounts[scan.CovHeaderInspected],
+			c.StatusCounts[scan.CovPartial], c.StatusCounts[scan.CovUnsupported],
+			c.StatusCounts[scan.CovNotChecked], c.StatusCounts[scan.CovFailed], c.StatusCounts[scan.CovUnknown])
+		for _, a := range c.Artifacts {
+			if a.Status == scan.CovUnsupported {
+				fmt.Fprintf(&b, "  not inspected: %s (%s) — %s\n", a.Path, a.Format, a.RiskNote)
+			}
+		}
+	}
 
 	if len(r.Findings) == 0 {
 		b.WriteString("\nNo findings. The check found no known risky patterns.\n")
+		if c := r.Analysis.ScanCoverage; c != nil && (c.UnsupportedArtifacts > 0 || !c.Complete) {
+			b.WriteString("This is not a clean bill of health: see Coverage for files that were not inspected.\n")
+		}
 	} else {
 		b.WriteString("\n")
 		for _, f := range r.Findings {

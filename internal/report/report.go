@@ -44,9 +44,10 @@ type RepoInfo struct {
 
 // AnalysisInfo records how and when the check ran.
 type AnalysisInfo struct {
-	GeneratedAt    time.Time `json:"generated_at"`
-	AnalyzedFiles  []string  `json:"analyzed_files"`
-	AutoMapTargets []string  `json:"auto_map_targets,omitempty"`
+	GeneratedAt    time.Time      `json:"generated_at"`
+	AnalyzedFiles  []string       `json:"analyzed_files"`
+	AutoMapTargets []string       `json:"auto_map_targets,omitempty"`
+	ScanCoverage   *scan.Coverage `json:"scan_coverage,omitempty"`
 }
 
 // Summary aggregates severities and the resulting exit code.
@@ -117,6 +118,7 @@ func Build(res *scan.Result, opts BuildOptions) (*Report, error) {
 			GeneratedAt:    opts.Now.UTC(),
 			AnalyzedFiles:  append([]string(nil), res.AnalyzedFiles...),
 			AutoMapTargets: append([]string(nil), res.AutoMapTargets...),
+			ScanCoverage:   coveragePtr(res),
 		},
 		Trust:    res.Trust,
 		Findings: append([]finding.Finding(nil), res.Findings...),
@@ -163,6 +165,18 @@ func Build(res *scan.Result, opts BuildOptions) (*Report, error) {
 	}
 	r.Summary = summary
 	return r, nil
+}
+
+// coveragePtr returns a pointer to res.Coverage when tree/coverage metadata was computed.
+func coveragePtr(res *scan.Result) *scan.Coverage {
+	if res == nil {
+		return nil
+	}
+	if len(res.Tree) == 0 && res.Coverage.TotalTreeFiles == 0 && !res.Coverage.Complete && len(res.Coverage.UnverifiedReasons) == 0 {
+		return nil
+	}
+	c := res.Coverage
+	return &c
 }
 
 // repoURL renders the canonical web URL of a repository.

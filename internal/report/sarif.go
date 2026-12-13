@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/trungminhdo4-glitch/modelgate/internal/finding"
 )
@@ -24,6 +25,9 @@ func (r *Report) SARIF() ([]byte, error) {
 				Text: fmt.Sprintf("%s: %s (%s)", f.Title, f.Message, strings.ToUpper(string(f.Severity))),
 			},
 			PartialFingerprints: map[string]string{"modelgate/v1": fingerprint(f)},
+			// SARIF levels fold critical and high into "error"; the exact severity
+			// stays available to consumers as a custom property.
+			Properties: sarifProperties{"severity": string(f.Severity)},
 		}
 		if f.File != "" {
 			loc := sarifLocation{PhysicalLocation: sarifPhysical{
@@ -50,14 +54,17 @@ func (r *Report) SARIF() ([]byte, error) {
 			Results: results,
 			Invocations: []sarifInvocation{{
 				ExecutionSuccessful: true,
+				EndTimeUTC:          r.Analysis.GeneratedAt.UTC().Format(time.RFC3339Nano),
 				Properties: sarifProperties{
 					"repository": r.Repo.URL,
+					"repo_id":    r.Repo.ID,
 					"revision":   r.Repo.Revision,
 					"failOn":     r.Summary.FailOn,
 					"mode":       r.Tool.Mode,
 					"exitCode":   fmt.Sprintf("%d", r.Summary.ExitCode),
 				},
 			}},
+			Properties: runProperties(r),
 		}},
 	}
 	data, err := json.MarshalIndent(log, "", "  ")
@@ -148,6 +155,7 @@ type sarifRun struct {
 	Tool        sarifTool         `json:"tool"`
 	Results     []sarifResult     `json:"results"`
 	Invocations []sarifInvocation `json:"invocations,omitempty"`
+	Properties  sarifProperties   `json:"properties,omitempty"`
 }
 
 type sarifTool struct {
@@ -179,6 +187,7 @@ type sarifResult struct {
 	Message             sarifText         `json:"message"`
 	Locations           []sarifLocation   `json:"locations,omitempty"`
 	PartialFingerprints map[string]string `json:"partialFingerprints,omitempty"`
+	Properties          sarifProperties   `json:"properties,omitempty"`
 }
 
 type sarifLocation struct {
@@ -200,7 +209,21 @@ type sarifRegion struct {
 
 type sarifInvocation struct {
 	ExecutionSuccessful bool            `json:"executionSuccessful"`
+	EndTimeUTC          string          `json:"endTimeUtc,omitempty"`
 	Properties          sarifProperties `json:"properties,omitempty"`
 }
 
 type sarifProperties map[string]any
+
+// runProperties carries the repository identity and the scan coverage, so a
+// SARIF consumer can tell "not reported" from "not inspected".
+func runProperties(r *Report) sarifProperties {
+	if r.Analysis.ScanCoverage == nil {
+		return nil
+	}
+	return sarifProperties{
+		"repo_id":       r.Repo.ID,
+		"revision":      r.Repo.Revision,
+		"scan_coverage": r.Analysis.ScanCoverage,
+	}
+}

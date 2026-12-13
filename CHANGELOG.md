@@ -11,6 +11,22 @@ signing and support policy.
 
 ### Added
 
+* Machine-readable `analysis.scan_coverage` in JSON and SARIF reports, with
+  per-artifact and per-rule-family coverage states (`full`, `header_inspected`,
+  `partial`, `unsupported`, `not_checked`, `failed`, `unknown`) reconciled with
+  bounded Safetensors/GGUF/ONNX header scanning, plus a `Coverage` summary line
+  in text reports.
+* `schema/report-1.0.schema.json` — published JSON Schema (draft-07) of the
+  JSON report; `internal/report/schema_test.go` checks real `Build` output
+  against it and fails on undeclared fields, missing required fields and
+  unknown coverage states. Consumers should ignore unknown fields; a missing
+  `analysis.scan_coverage` (older reports) means coverage unknown, never complete.
+* SARIF results carry the exact ModelGate severity in `properties.severity`
+  (SARIF `level` folds critical and high into `error`), `invocations[0].endTimeUtc`
+  carries the scan time, and `runs[0].properties` carries `repo_id`, `revision`,
+  and `scan_coverage`.
+* `examples/fixture-server` — GET-only local fixture server on `127.0.0.1` for
+  running `modelgate check --api-url` offline.
 * Metadata-only `MG-ARTIFACT-001` review notices for checkpoint filenames that
   may use pickle serialization, including standard PyTorch weight shards. No
   weight contents are downloaded or deserialized. Notices use low severity and
