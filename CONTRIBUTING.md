@@ -33,6 +33,15 @@ The name and email must match your Git identity (`git config user.name` /
 (for example Dependabot, `<id>+<name>[bot]@users.noreply.github.com`) are exempt,
 because a bot cannot certify the DCO.
 
+The check also rejects obvious placeholder identities: template names
+(`Your Name`, `DEIN NAME`), template addresses (`your.email@example.com`,
+`deine@mail`), domains without a dot (`x@localhost`) and the reserved
+top-level domains `.test`, `.example`, `.invalid` and `.localhost`.
+A passing check proves only that each commit has a sign-off whose email
+matches the author email and does not look like a placeholder. It does
+**not** prove who signed off: Git author data is self-declared. Reviewers
+must still confirm that the identity is real.
+
 **Decision (identity vs. DCO check):** the repository-local Git identity is
 `trung-dev <trung-dev@users.noreply.github.com>` and the DCO check stays
 configured against the *author email of each commit* rather than against a

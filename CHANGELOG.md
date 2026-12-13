@@ -91,6 +91,9 @@ signing and support policy.
 
 ### Fixed
 
+* CI: `ci/check-dco.mjs` rejects obvious placeholder identities (template
+  names and addresses, single-label domains, `.test`/`.example`/`.invalid`/
+  `.localhost`). A passing DCO check still does not prove who signed off.
 * Coverage: a small container that cannot be parsed as a ZIP archive is now
   `failed` ("container could not be parsed as a ZIP archive") instead of
   `partial` with "entry metadata inspected". It no longer counts as checked in

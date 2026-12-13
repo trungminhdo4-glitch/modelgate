@@ -120,6 +120,37 @@ test("dco still requires sign-off from a human noreply address", () => {
   assert.match(res.reason, /missing Signed-off-by/);
 });
 
+// A matching but obviously fake identity is not a DCO sign-off. The gate
+// cannot prove who signed; it only rejects identities nobody can hold.
+for (const [label, name, email] of [
+  ["template placeholder (German)", "DEIN NAME", "deine@mail"],
+  ["template placeholder (English)", "Your Name", "your.email@example.com"],
+  ["single-label domain", "OpenCode", "opencode@localhost"],
+  ["reserved .invalid", "Dev", "dev@host.invalid"],
+  ["reserved .test", "Dev", "dev@ci.test"],
+  ["reserved .localhost", "Dev", "dev@box.localhost"],
+  ["reserved .example", "Dev", "dev@corp.example"],
+]) {
+  test(`dco rejects a placeholder identity: ${label}`, () => {
+    const res = checkCommit("feat: x", `Signed-off-by: ${name} <${email}>`, email);
+    assert.equal(res.ok, false, label);
+    assert.match(res.reason, /placeholder/);
+  });
+}
+
+test("dco rejects a placeholder name with a real-looking email", () => {
+  const res = checkCommit("feat: x", "Signed-off-by: Your Name <dev@example.org>", "dev@example.org");
+  assert.equal(res.ok, false);
+  assert.match(res.reason, /placeholder/);
+});
+
+test("dco keeps accepting ordinary identities (no allow-list)", () => {
+  for (const email of ["trung@example.com", "12345+someone@users.noreply.github.com", "a.b@sub.domain.de"]) {
+    const res = checkCommit("feat: x", `Signed-off-by: Some One <${email}>`, email);
+    assert.equal(res.ok, true, email);
+  }
+});
+
 test("sbom builds a valid CycloneDX 1.6 document", () => {
   const bom = buildBom(
     [
