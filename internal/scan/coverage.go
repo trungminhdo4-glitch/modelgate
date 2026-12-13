@@ -76,6 +76,8 @@ func ComputeCoverage(res *Result) Coverage {
 			switch {
 			case f.Title == "Model weight headers not scanned":
 				reasonsSet["weight_headers_not_scanned"] = struct{}{}
+			case f.Title == containerNoticeTitle:
+				reasonsSet["containers_not_fully_inspected"] = struct{}{}
 			case f.File != "":
 				reasonsSet["lfs_or_size_skipped"] = struct{}{}
 			default:

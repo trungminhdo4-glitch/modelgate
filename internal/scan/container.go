@@ -632,6 +632,9 @@ type containerCoverage struct {
 	budgetExhausted  int
 }
 
+// containerNoticeTitle marks the archive coverage notice (MG-LIMIT-001 without a file).
+const containerNoticeTitle = "Model archive containers not fully inspected"
+
 func (c containerCoverage) incomplete() int {
 	return c.centralDirOnly + c.opaqueArchive + c.unscannedLFS + c.unscannedSize +
 		c.unscannedLimit + c.unscannedFetched + c.rangeFailed + c.budgetExhausted
@@ -640,14 +643,23 @@ func (c containerCoverage) incomplete() int {
 // containerFindings inspects nested model containers (.keras, .npz, .mar, .zip,
 // .whl) and records explicit coverage limits for stream archives (.tar,
 // .tar.gz, .tgz, .nemo) or partially inspected large/LFS containers.
-func (a *analyzer) containerFindings(ctx context.Context, budget *int64) ([]string, []finding.Finding, error) {
+func (a *analyzer) containerFindings(ctx context.Context, budget *int64) ([]string, []finding.Finding, map[string]WeightOutcome, error) {
 	rf, canRange := a.f.(hf.RangeFetcher)
 	var cov containerCoverage
+	outcomes := map[string]WeightOutcome{}
+	set := func(p, status, reason string, metadataComplete bool) {
+		o := WeightOutcome{Status: status, Reason: reason, metadataComplete: metadataComplete}
+		if status == CovPartial {
+			o.Rules = []string{RuleArchiveNested}
+		}
+		outcomes[p] = o
+	}
 	var smallZip, rangedZip []string
 
 	for p, entry := range a.fileIndex {
 		if isOpaqueStreamArchivePath(p) {
 			cov.opaqueArchive++
+			set(p, CovNotChecked, "stream archive without a random-access index; members are not listed or inspected", false)
 			continue
 		}
 		ext := strings.ToLower(pathpkg.Ext(p))
@@ -660,8 +672,10 @@ func (a *analyzer) containerFindings(ctx context.Context, budget *int64) ([]stri
 			smallZip = append(smallZip, p)
 		case !canRange && entry.LFS != nil:
 			cov.unscannedLFS++
+			set(p, CovNotChecked, "Git LFS container not inspected (fetcher does not support byte-range reads)", false)
 		case !canRange:
 			cov.unscannedSize++
+			set(p, CovNotChecked, "container exceeds size limit and fetcher does not support byte-range reads", false)
 		default:
 			rangedZip = append(rangedZip, p)
 		}
@@ -669,11 +683,17 @@ func (a *analyzer) containerFindings(ctx context.Context, budget *int64) ([]stri
 
 	sort.Strings(smallZip)
 	if len(smallZip) > a.opts.MaxFiles {
+		for _, p := range smallZip[a.opts.MaxFiles:] {
+			set(p, CovNotChecked, "container skipped by analysis file limit", false)
+		}
 		cov.unscannedLimit += len(smallZip) - a.opts.MaxFiles
 		smallZip = smallZip[:a.opts.MaxFiles]
 	}
 	sort.Strings(rangedZip)
 	if len(rangedZip) > a.opts.MaxFiles {
+		for _, p := range rangedZip[a.opts.MaxFiles:] {
+			set(p, CovNotChecked, "container skipped by analysis file limit", false)
+		}
 		cov.unscannedLimit += len(rangedZip) - a.opts.MaxFiles
 		rangedZip = rangedZip[:a.opts.MaxFiles]
 	}
@@ -686,12 +706,14 @@ func (a *analyzer) containerFindings(ctx context.Context, budget *int64) ([]stri
 		if err != nil {
 			if hf.IsNotFound(err) || errors.Is(err, hf.ErrTooLarge) {
 				cov.unscannedFetched++
+				set(file, CovFailed, "container could not be fetched for inspection (not found or too large)", false)
 				continue
 			}
-			return analyzed, findings, fmt.Errorf("reading container %s: %w", file, err)
+			return analyzed, findings, outcomes, fmt.Errorf("reading container %s: %w", file, err)
 		}
 		if int64(len(raw)) > a.opts.MaxFileBytes || isLFSPointer(raw) {
 			cov.unscannedFetched++
+			set(file, CovFailed, "container could not be inspected (exceeded size limit or unexpected Git LFS pointer)", false)
 			continue
 		}
 		analyzed = append(analyzed, file)
@@ -699,8 +721,10 @@ func (a *analyzer) containerFindings(ctx context.Context, budget *int64) ([]stri
 		findings = append(findings, fs...)
 		if partial {
 			cov.centralDirOnly++
+			set(file, CovPartial, "ZIP entry or nested-member inspection cap reached; remaining entries and member payloads are not inspected", false)
 		} else {
 			cov.fullScanned++
+			set(file, CovPartial, "ZIP entry metadata and selected members inspected; other member payloads are not inspected", true)
 		}
 	}
 
@@ -712,27 +736,32 @@ func (a *analyzer) containerFindings(ctx context.Context, budget *int64) ([]stri
 		}
 		if size < minZipEOCDSize {
 			cov.rangeFailed++
+			set(file, CovFailed, "container too small to hold a ZIP end-of-central-directory record", false)
 			continue
 		}
 		tailLen := min(size, maxZipTailRangeBytes)
 		offset := size - tailLen
 		tail, outcome, err := a.readRange(ctx, rf, file, size, offset, tailLen, budget)
 		if err != nil {
-			return analyzed, findings, err
+			return analyzed, findings, outcomes, err
 		}
 		switch outcome {
 		case rangeOverBudget:
 			cov.budgetExhausted++
+			set(file, CovNotChecked, "bounded byte-range budget exhausted before container inspection", false)
 		case rangeFailed, rangeOverCap:
 			cov.rangeFailed++
+			set(file, CovFailed, "bounded tail byte-range read failed or the central directory exceeds the range cap", false)
 		case rangeScanned:
 			fs, incomplete := ScanZipCentralDirTail(file, tail, size)
 			findings = append(findings, fs...)
 			analyzed = append(analyzed, file)
 			if incomplete {
 				cov.centralDirOnly++
+				set(file, CovPartial, "ZIP central directory read via bounded byte-range only in part; member bodies are not inspected", false)
 			} else {
 				cov.fullScanned++
+				set(file, CovPartial, "ZIP central directory read via bounded byte-range; member bodies are not inspected", true)
 			}
 		}
 	}
@@ -741,7 +770,7 @@ func (a *analyzer) containerFindings(ctx context.Context, budget *int64) ([]stri
 		findings = append(findings, finding.Finding{
 			Rule:     RuleLimit,
 			Severity: finding.SeverityInfo,
-			Title:    "Model archive containers not fully inspected",
+			Title:    containerNoticeTitle,
 			Message: fmt.Sprintf("%d model archive/container file(s) were not or only partly inspected "+
 				"(central-directory-only without inner member bodies: %d, stream archives without random-access index: %d, "+
 				"Git LFS without range support: %d, over %d-byte limit: %d, over %d-file limit: %d, "+
@@ -755,5 +784,5 @@ func (a *analyzer) containerFindings(ctx context.Context, budget *int64) ([]stri
 		})
 	}
 
-	return analyzed, findings, nil
+	return analyzed, findings, outcomes, nil
 }

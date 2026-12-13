@@ -71,18 +71,19 @@ func (o *Options) withDefaults() {
 
 // Result is the complete outcome of one read-only analysis run.
 type Result struct {
-	RepoType       string                   `json:"repo_type"`
-	RepoID         string                   `json:"repo_id"`
-	Revision       string                   `json:"revision"`
-	PinnedRevision string                   `json:"pinned_revision,omitempty"`
-	Tree           []hf.TreeEntry           `json:"-"`
-	WeightOutcomes map[string]WeightOutcome `json:"-"`
-	AnalyzedFiles  []string                 `json:"analyzed_files"`
-	AutoMapTargets []string                 `json:"auto_map_targets,omitempty"`
-	Trust          TrustAssessment          `json:"trust_remote_code"`
-	Coverage       Coverage                 `json:"scan_coverage"`
-	Findings       []finding.Finding        `json:"findings"`
-	Delta          *pin.Delta               `json:"delta,omitempty"`
+	RepoType          string                   `json:"repo_type"`
+	RepoID            string                   `json:"repo_id"`
+	Revision          string                   `json:"revision"`
+	PinnedRevision    string                   `json:"pinned_revision,omitempty"`
+	Tree              []hf.TreeEntry           `json:"-"`
+	WeightOutcomes    map[string]WeightOutcome `json:"-"`
+	ContainerOutcomes map[string]WeightOutcome `json:"-"`
+	AnalyzedFiles     []string                 `json:"analyzed_files"`
+	AutoMapTargets    []string                 `json:"auto_map_targets,omitempty"`
+	Trust             TrustAssessment          `json:"trust_remote_code"`
+	Coverage          Coverage                 `json:"scan_coverage"`
+	Findings          []finding.Finding        `json:"findings"`
+	Delta             *pin.Delta               `json:"delta,omitempty"`
 }
 
 // Analyze performs a full, read-only supply-chain check of one repository.
@@ -133,16 +134,17 @@ func Analyze(ctx context.Context, f hf.Fetcher, opts Options) (*Result, error) {
 	}
 
 	res := &Result{
-		RepoType:       opts.RepoType,
-		RepoID:         opts.RepoID,
-		Revision:       rev,
-		PinnedRevision: opts.Pin,
-		Tree:           tree,
-		WeightOutcomes: weights,
-		AnalyzedFiles:  files,
-		AutoMapTargets: targets,
-		Trust:          trust,
-		Findings:       findings,
+		RepoType:          opts.RepoType,
+		RepoID:            opts.RepoID,
+		Revision:          rev,
+		PinnedRevision:    opts.Pin,
+		Tree:              tree,
+		WeightOutcomes:    weights,
+		ContainerOutcomes: current.containerOutcomes,
+		AnalyzedFiles:     files,
+		AutoMapTargets:    targets,
+		Trust:             trust,
+		Findings:          findings,
 	}
 
 	if opts.Pin != "" {
@@ -224,6 +226,9 @@ type analyzer struct {
 	opts      Options
 	rev       string
 	fileIndex map[string]hf.TreeEntry
+
+	// containerOutcomes is the per-file result of containerFindings.
+	containerOutcomes map[string]WeightOutcome
 }
 
 func newAnalyzer(f hf.Fetcher, opts Options, rev string, tree []hf.TreeEntry) *analyzer {
@@ -286,12 +291,13 @@ func (a *analyzer) run(ctx context.Context) (files []string, findings []finding.
 	findings = append(findings, binFindings...)
 	weights = binWeights
 
-	contFiles, contFindings, err := a.containerFindings(ctx, &rangeBudget)
+	contFiles, contFindings, contOutcomes, err := a.containerFindings(ctx, &rangeBudget)
 	if err != nil {
 		return nil, nil, trust, nil, nil, err
 	}
 	files = append(files, contFiles...)
 	findings = append(findings, contFindings...)
+	a.containerOutcomes = contOutcomes
 
 	if a.opts.RepoType == hf.RepoDataset {
 		targets, trust.DatasetScripts = a.datasetScripts()
@@ -402,7 +408,7 @@ func (a *analyzer) run(ctx context.Context) (files []string, findings []finding.
 		findings = append(findings, finding.Finding{
 			Rule:        RuleLimit,
 			Severity:    finding.SeverityMedium,
-			Title:       "Analysis file limit reached",
+			Title:       fileLimitTitle,
 			Message:     fmt.Sprintf("Repository has at least %d candidate file(s) (targets and their relative imports); only the first %d were analyzed.", len(queue), a.opts.MaxFiles),
 			Remediation: "Raise the limit deliberately or split the review; do not assume the rest is clean.",
 		})
@@ -412,6 +418,9 @@ func (a *analyzer) run(ctx context.Context) (files []string, findings []finding.
 	}
 	return files, findings, trust, targets, weights, nil
 }
+
+// fileLimitTitle marks the Python analysis file-limit notice (MG-LIMIT-001 without a file).
+const fileLimitTitle = "Analysis file limit reached"
 
 // Relative imports as transformers' trust_remote_code loader detects them
 // (dynamic_module_utils.get_relative_imports): it downloads and imports each

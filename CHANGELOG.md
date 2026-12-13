@@ -11,6 +11,9 @@ signing and support policy.
 
 ### Added
 
+* `archive_containers` rule family in `scan_coverage.rule_families`
+  (MG-ARCHIVE-001, MG-KERAS-001): counts ZIP containers and stream archives
+  and reports how many had their full entry metadata inspected.
 * Machine-readable `analysis.scan_coverage` in JSON and SARIF reports, with
   per-artifact and per-rule-family coverage states (`full`, `header_inspected`,
   `partial`, `unsupported`, `not_checked`, `failed`, `unknown`) reconciled with
@@ -87,6 +90,14 @@ signing and support policy.
   `\` are rejected.
 
 ### Fixed
+
+* Coverage: the archive coverage notice no longer counts as the Python file
+  limit, so it cannot flip `python_patterns` to `partial`/`unknown` or report
+  `file_limit_reached`; it now reports `containers_not_fully_inspected`.
+* Coverage: ZIP containers and stream archives get their per-file status from
+  what the container scanner did (`partial`, `failed`, `not_checked` with a
+  reason) instead of "no ModelGate rule applies"; opened `.npz`/`.keras`
+  containers keep their risk note and stay counted in `model_weights`.
 
 * `modelgate rules` rejects unexpected positional arguments instead of
   silently printing the entire catalogue.

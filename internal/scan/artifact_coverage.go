@@ -39,6 +39,10 @@ type WeightOutcome struct {
 	Format string
 	Reason string
 	Rules  []string
+
+	// metadataComplete is set for containers whose entry metadata was read
+	// for every entry (archive rules ran over the whole entry list).
+	metadataComplete bool
 }
 
 // ArtifactCoverage is the coverage of one repository file.
@@ -135,7 +139,7 @@ func ComputeArtifactCoverage(res *Result) ([]ArtifactCoverage, []RuleFamilyCover
 	for _, f := range res.Findings {
 		byFile[f.File] = append(byFile[f.File], f)
 		switch {
-		case f.Rule == RuleLimit && f.File == "" && f.Title != "Model weight headers not scanned":
+		case f.Rule == RuleLimit && f.File == "" && f.Title == fileLimitTitle:
 			pythonFileLimit = true
 		case f.Rule == RuleConfigInvalid && (f.File == "" || strings.EqualFold(f.File, "config.json")):
 			cfgInvalid = true
@@ -178,6 +182,14 @@ func classifyArtifact(p string, res *Result, analyzed, targets map[string]bool, 
 		a.Format = wo.Format
 		a.Reason = wo.Reason
 		a.Rules = append([]string(nil), wo.Rules...)
+		return a
+	}
+	if co, ok := res.ContainerOutcomes[p]; ok {
+		a.Status, a.Reason = co.Status, co.Reason
+		a.Rules = append([]string(nil), co.Rules...)
+		if f, note, ok := detectUnsupportedModelFormat(p); ok {
+			a.Format, a.RiskNote = f, note
+		}
 		return a
 	}
 	if wf := weightFormatName(p); wf != "" {
@@ -433,14 +445,47 @@ func ruleFamilies(res *Result, analyzed, targets map[string]bool, cfgInvalid, py
 	}
 	out = append(out, pinf)
 
+	arch := RuleFamilyCoverage{Family: "archive_containers", RuleIDs: []string{RuleArchiveNested, RuleKerasConfig}}
+	archFailed := 0
+	for _, a := range arts {
+		co, ok := res.ContainerOutcomes[a.Path]
+		if !ok && !isZipContainerExt(strings.ToLower(path.Ext(a.Path))) && !isOpaqueStreamArchivePath(a.Path) {
+			continue
+		}
+		arch.InScope++
+		switch {
+		case ok && co.metadataComplete:
+			arch.Checked++
+		case a.Status == CovFailed:
+			archFailed++
+		}
+	}
+	switch {
+	case arch.InScope == 0:
+		arch.Status, arch.Reason = CovNotChecked, "no ZIP containers or stream archives in repository"
+	case arch.Checked == arch.InScope:
+		arch.Status, arch.Reason = CovFull, "entry metadata of every container was inspected (member payloads other than selected configs and code are not)"
+	case archFailed == arch.InScope:
+		arch.Status, arch.Reason = CovFailed, "inspection failed for every container"
+	case arch.Checked == 0 && archFailed == 0:
+		arch.Status, arch.Reason = CovNotChecked, "containers present but none had their entry metadata inspected"
+	default:
+		arch.Status, arch.Reason = CovPartial, "only some containers had their full entry metadata inspected"
+	}
+	out = append(out, arch)
+
+	// model_weights counts every file of a format with a known load-time code
+	// execution risk whose payload ModelGate did not inspect: unopened pickle,
+	// Keras/HDF5, NumPy and GGML files, and opened ZIP containers (.keras, .npz)
+	// whose member payloads were not read.
 	w := RuleFamilyCoverage{Family: "model_weights", RuleIDs: []string{RuleArtifactFormat}}
 	for _, a := range arts {
-		if a.Status == CovUnsupported {
+		if a.Status == CovUnsupported || a.RiskNote != "" {
 			w.InScope++
 		}
 	}
 	if w.InScope > 0 {
-		w.Status, w.Reason = CovUnsupported, "unsupported serialized model files present (pickle/keras/numpy/ggml); contents are not inspected"
+		w.Status, w.Reason = CovUnsupported, "serialized model files with a load-time code risk present (pickle/keras/numpy/ggml); their payloads are not inspected"
 	} else {
 		w.Status, w.Reason = CovNotChecked, "no unsupported serialized model files recognised"
 	}

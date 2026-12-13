@@ -3,6 +3,7 @@ package scan
 import (
 	"bytes"
 	"encoding/binary"
+	"strings"
 	"testing"
 
 	"github.com/trungminhdo4-glitch/modelgate/internal/finding"
@@ -329,5 +330,88 @@ func TestInspectedZipContainersArePartialNotUnsupported(t *testing.T) {
 	}
 	if arts["big.keras"].Status != CovUnsupported {
 		t.Errorf("big.keras (not opened): want unsupported, got %+v", arts["big.keras"])
+	}
+}
+
+// The archive coverage notice (MG-LIMIT-001, File "") is not the Python file
+// limit: it must not degrade python_patterns, and its unverified reason must
+// name what was actually incomplete.
+func TestContainerNoticeDoesNotFlipPythonLimit(t *testing.T) {
+	res := &Result{
+		Tree: []hf.TreeEntry{
+			{Type: "file", Path: "config.json"},
+			{Type: "file", Path: "modeling.py"},
+			{Type: "file", Path: "weights.tar.gz"},
+		},
+		AnalyzedFiles:  []string{"modeling.py"},
+		AutoMapTargets: []string{"modeling.py"},
+		Trust:          TrustAssessment{AutoMapCount: 1},
+		Findings: []finding.Finding{
+			{Rule: RuleLimit, Severity: finding.SeverityInfo, Title: containerNoticeTitle},
+		},
+	}
+	cov := ComputeCoverage(res)
+	fams := famByName(cov.RuleFamilies)
+	if fams["python_patterns"].Status != CovFull {
+		t.Errorf("container notice flipped python_patterns: %+v", fams["python_patterns"])
+	}
+	for _, r := range cov.UnverifiedReasons {
+		if r == "file_limit_reached" {
+			t.Errorf("container notice reported as file_limit_reached: %v", cov.UnverifiedReasons)
+		}
+	}
+	if !contains(cov.UnverifiedReasons, "containers_not_fully_inspected") {
+		t.Errorf("want containers_not_fully_inspected in %v", cov.UnverifiedReasons)
+	}
+	if cov.Complete {
+		t.Error("Complete must stay false when containers were not fully inspected")
+	}
+}
+
+func contains(xs []string, s string) bool {
+	for _, x := range xs {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}
+
+// Per-file and per-rule coverage of ZIP containers and stream archives must
+// follow what containerFindings actually did, and an opened container whose
+// member payloads can hold pickles keeps its risk class in model_weights.
+func TestContainerCoverageFollowsScanOutcome(t *testing.T) {
+	npz := buildZipBytes(t, map[string][]byte{"arr_0.npy": []byte("\x93NUMPY\x01\x00v\x00{'descr': '<f4', 'fortran_order': False, 'shape': (1,), }")})
+	srv := rangeRepo(t, testserver.RangeIgnore,
+		testserver.File{Path: "arrays.npz", Content: npz},
+		testserver.File{Path: "weights.tar.gz", Content: []byte("not-really-a-tarball")},
+		testserver.File{Path: "bundle.zip", Content: npz, LFSOID: "lfs-zip-01", Size: 64 << 20},
+	)
+	res := analyzeRange(t, fetcher(t, srv))
+	a := artByPath(res.Coverage.Artifacts)
+
+	if got := a["arrays.npz"]; got.Status != CovPartial || got.Format != "numpy" || got.RiskNote == "" {
+		t.Errorf("arrays.npz: want partial numpy with risk note, got %+v", got)
+	}
+	if got := a["weights.tar.gz"]; got.Status != CovNotChecked || !strings.Contains(got.Reason, "stream archive") {
+		t.Errorf("weights.tar.gz: want not_checked stream archive, got %+v", got)
+	}
+	if got := a["bundle.zip"]; got.Status != CovFailed || strings.Contains(got.Reason, "no ModelGate rule applies") {
+		t.Errorf("bundle.zip (range refused): want failed, got %+v", got)
+	}
+
+	fams := famByName(res.Coverage.RuleFamilies)
+	arch, ok := fams["archive_containers"]
+	if !ok {
+		t.Fatalf("archive_containers family missing: %+v", res.Coverage.RuleFamilies)
+	}
+	if arch.InScope != 3 || arch.Checked != 1 || arch.Status != CovPartial {
+		t.Errorf("archive_containers: want in_scope=3 checked=1 partial, got %+v", arch)
+	}
+	if mw := fams["model_weights"]; mw.Status != CovUnsupported || mw.InScope < 1 {
+		t.Errorf("model_weights must keep the opened .npz risk class, got %+v", mw)
+	}
+	if fams["python_patterns"].Status == CovUnknown {
+		t.Errorf("python_patterns flipped to unknown by the container notice: %+v", fams["python_patterns"])
 	}
 }
