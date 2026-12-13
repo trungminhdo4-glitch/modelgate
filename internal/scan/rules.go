@@ -165,7 +165,7 @@ var pyRules = []pyRule{
 			regexp.MustCompile(`(?i)pipedream\.net`),
 			regexp.MustCompile(`(?i)transfer\.sh`),
 			regexp.MustCompile(`(?i)pastebin\.com/api`),
-			regexp.MustCompile(`(?i) requestbin`),
+			regexp.MustCompile(`(?i)requestbin`),
 		},
 		Remediation: "Do not load model code that embeds a data-drop endpoint.",
 		References:  []string{"https://attack.mitre.org/techniques/T1041/"},
