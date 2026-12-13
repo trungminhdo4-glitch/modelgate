@@ -186,11 +186,19 @@ type zipEntryMeta struct {
 // ScanZipContainerBytes inspects an in-memory ZIP-backed model container
 // (.keras, .npz, .mar, .zip, .whl) safely without unbounded decompression.
 func ScanZipContainerBytes(file string, raw []byte) (findings []finding.Finding, partial bool) {
+	findings, partial, _ = scanZipContainer(file, raw)
+	return findings, partial
+}
+
+// scanZipContainer is ScanZipContainerBytes plus parsed=false when raw is not a
+// readable ZIP archive. Such a container was never inspected, so the caller
+// must not record it as covered.
+func scanZipContainer(file string, raw []byte) (findings []finding.Finding, partial, parsed bool) {
 	zr, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
 	if err != nil {
 		ext := strings.ToLower(pathpkg.Ext(file))
 		if spoof := DetectFormatSpoof(file, raw, int64(len(raw))); spoof != nil && strings.Contains(spoof.Message, "Python Pickle") {
-			return []finding.Finding{*spoof}, false
+			return []finding.Finding{*spoof}, false, false
 		}
 		return []finding.Finding{{
 			Rule:        RuleArchiveNested,
@@ -200,7 +208,7 @@ func ScanZipContainerBytes(file string, raw []byte) (findings []finding.Finding,
 			File:        file,
 			Remediation: "Inspect the container out-of-band before loading; a corrupted or spoofed container may trigger unsafe fallback loaders.",
 			References:  archiveRefs,
-		}}, false
+		}}, false, false
 	}
 
 	ext := strings.ToLower(pathpkg.Ext(file))
@@ -266,7 +274,7 @@ func ScanZipContainerBytes(file string, raw []byte) (findings []finding.Finding,
 			findings = append(findings, ScanONNXExternalData(virtualPath, body)...)
 		}
 	}
-	return findings, partial
+	return findings, partial, true
 }
 
 func readBoundedZipMember(zf *zip.File) ([]byte, bool) {
@@ -717,8 +725,13 @@ func (a *analyzer) containerFindings(ctx context.Context, budget *int64) ([]stri
 			continue
 		}
 		analyzed = append(analyzed, file)
-		fs, partial := ScanZipContainerBytes(file, raw)
+		fs, partial, parsed := scanZipContainer(file, raw)
 		findings = append(findings, fs...)
+		if !parsed {
+			cov.unscannedFetched++
+			set(file, CovFailed, "container could not be parsed as a ZIP archive; entries and members were not inspected", false)
+			continue
+		}
 		if partial {
 			cov.centralDirOnly++
 			set(file, CovPartial, "ZIP entry or nested-member inspection cap reached; remaining entries and member payloads are not inspected", false)

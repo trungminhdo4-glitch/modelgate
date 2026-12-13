@@ -415,3 +415,35 @@ func TestContainerCoverageFollowsScanOutcome(t *testing.T) {
 		t.Errorf("python_patterns flipped to unknown by the container notice: %+v", fams["python_patterns"])
 	}
 }
+
+// P25: a small container that cannot be parsed as a ZIP was never inspected.
+// It must not be reported as "entry metadata inspected" or counted as checked
+// in archive_containers, and the scan must not be complete. Before the fix a
+// lone malformed .zip yielded archive_containers full (1/1) and complete=true.
+func TestMalformedSmallZipIsFailedNotInspected(t *testing.T) {
+	srv := rangeRepo(t, testserver.RangeIgnore,
+		testserver.File{Path: "config.json", Content: []byte(`{"model_type":"demo"}`)},
+		testserver.File{Path: "bundle.zip", Content: []byte("not really a zip\n")},
+	)
+	res := analyzeRange(t, fetcher(t, srv))
+	a := artByPath(res.Coverage.Artifacts)
+	if got := a["bundle.zip"]; got.Status != CovFailed || strings.Contains(got.Reason, "metadata and selected members inspected") {
+		t.Errorf("bundle.zip (not a ZIP): want failed, got %+v", got)
+	}
+	arch := famByName(res.Coverage.RuleFamilies)["archive_containers"]
+	if arch.Checked != 0 || arch.Status != CovFailed {
+		t.Errorf("archive_containers: want failed with checked=0, got %+v", arch)
+	}
+	if res.Coverage.Complete {
+		t.Errorf("Complete must be false when a container could not be parsed: %+v", res.Coverage.UnverifiedReasons)
+	}
+	found := false
+	for _, f := range res.Findings {
+		if f.Rule == RuleArchiveNested && f.File == "bundle.zip" {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("the MG-ARCHIVE-001 finding for the malformed container must stay")
+	}
+}

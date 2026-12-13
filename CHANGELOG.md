@@ -91,6 +91,12 @@ signing and support policy.
 
 ### Fixed
 
+* Coverage: a small container that cannot be parsed as a ZIP archive is now
+  `failed` ("container could not be parsed as a ZIP archive") instead of
+  `partial` with "entry metadata inspected". It no longer counts as checked in
+  `archive_containers`, and the archive coverage notice makes the scan
+  incomplete. Before, a lone malformed `.zip` gave `archive_containers: full`
+  and `complete: true`. The MG-ARCHIVE-001 finding is unchanged.
 * Coverage: the archive coverage notice no longer counts as the Python file
   limit, so it cannot flip `python_patterns` to `partial`/`unknown` or report
   `file_limit_reached`; it now reports `containers_not_fully_inspected`.
