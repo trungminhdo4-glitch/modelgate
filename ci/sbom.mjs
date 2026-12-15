@@ -9,9 +9,49 @@
 // Exit codes: 0 = sbom written, 1 = invalid input, 2 = usage/tool error.
 
 import { execFileSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
+import path from "node:path";
 import process from "node:process";
+
+export function detectVerifiableLicense(rootDir) {
+  const licPath = path.join(rootDir, "LICENSE");
+  if (!existsSync(licPath)) return null;
+  const txt = readFileSync(licPath, "utf8");
+  if (/Apache License\s+Version 2\.0,\s*January 2004/i.test(txt)) return "Apache-2.0";
+  if (/Permission is hereby granted, free of charge/i.test(txt) && /MIT License/i.test(txt)) return "MIT";
+  return null;
+}
+
+function collectGoSourceFiles(dir, rootDir, out = []) {
+  for (const ent of readdirSync(dir, { withFileTypes: true })) {
+    if (ent.name === ".git" || ent.name === "node_modules" || ent.name.startsWith(".")) continue;
+    const full = path.join(dir, ent.name);
+    if (ent.isDirectory()) collectGoSourceFiles(full, rootDir, out);
+    else if (ent.isFile() && (ent.name === "go.mod" || ent.name === "go.sum" || ent.name.endsWith(".go"))) {
+      out.push(path.relative(rootDir, full).replace(/\\/g, "/"));
+    }
+  }
+  return out;
+}
+
+export function computeVerifiableHash(rootDir, artifactPath = null) {
+  if (artifactPath) {
+    if (!existsSync(artifactPath) || !statSync(artifactPath).isFile()) {
+      throw new Error(`artifact not found: ${artifactPath}`);
+    }
+    const content = createHash("sha256").update(readFileSync(artifactPath)).digest("hex");
+    return { alg: "SHA-256", content, scope: `artifact:${path.basename(artifactPath)}` };
+  }
+  const files = collectGoSourceFiles(rootDir, rootDir).sort();
+  if (files.length === 0) return null;
+  const h = createHash("sha256");
+  for (const rel of files) {
+    const fh = createHash("sha256").update(readFileSync(path.join(rootDir, rel))).digest("hex");
+    h.update(`${fh}  ${rel}\n`);
+  }
+  return { alg: "SHA-256", content: h.digest("hex"), scope: "go-source-manifest" };
+}
 
 export function buildBom(modules, opts) {
   const components = modules.map((m) => {
@@ -23,7 +63,16 @@ export function buildBom(modules, opts) {
       purl: `pkg:golang/${m.Path}@${m.Version || "v0.0.0"}`,
       scope: m.Main ? "required" : "optional",
     };
-    if (m.Main) c.type = "application";
+    if (m.Main) {
+      c.type = "application";
+      if (opts.licenseId) {
+        c.licenses = [{ license: { id: opts.licenseId } }];
+      }
+      if (opts.hashInfo) {
+        c.hashes = [{ alg: opts.hashInfo.alg, content: opts.hashInfo.content }];
+        c.properties = [{ name: "modelgate:hash-scope", value: opts.hashInfo.scope }];
+      }
+    }
     if (m.Replace) {
       c.name = m.Replace.Path || m.Path;
       c.version = m.Replace.Version || m.Version || "v0.0.0";
@@ -85,9 +134,11 @@ function main(argv) {
   const timestamp = tsIdx >= 0 ? argv[tsIdx + 1] : new Date().toISOString().replace(/\.\d+Z$/, "Z");
   const verIdx = argv.indexOf("--tool-version");
   const toolVersion = verIdx >= 0 ? argv[verIdx + 1] : "dev";
+  const artIdx = argv.indexOf("--artifact");
+  const artifactPath = artIdx >= 0 ? argv[artIdx + 1] : null;
   if (!outPath || argv.includes("--help")) {
     process.stderr.write(
-      "usage: node ci/sbom.mjs [--out sbom.cdx.json] [--timestamp ISO] [--tool-version V]\n" +
+      "usage: node ci/sbom.mjs [--out sbom.cdx.json] [--timestamp ISO] [--tool-version V] [--artifact FILE]\n" +
         "exit 0 = written, 1 = invalid, 2 = tool error\n",
     );
     return argv.includes("--help") ? 0 : 2;
@@ -129,8 +180,17 @@ function main(argv) {
     return 1;
   }
 
-  const serial = deterministicSerial(JSON.stringify(modules) + timestamp + toolVersion);
-  const bom = buildBom(modules, { serial, timestamp, toolVersion });
+  const rootDir = process.cwd();
+  const licenseId = detectVerifiableLicense(rootDir);
+  let hashInfo = null;
+  try {
+    hashInfo = computeVerifiableHash(rootDir, artifactPath);
+  } catch (err) {
+    process.stderr.write(`sbom: ${err.message}\n`);
+    return 2;
+  }
+  const serial = deterministicSerial(JSON.stringify(modules) + timestamp + toolVersion + (hashInfo?.content || ""));
+  const bom = buildBom(modules, { serial, timestamp, toolVersion, licenseId, hashInfo });
   const problems = validateBom(bom);
   if (problems.length > 0) {
     for (const p of problems) process.stderr.write(`sbom: ${p}\n`);
