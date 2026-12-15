@@ -11,6 +11,25 @@ signing and support policy.
 
 ### Added
 
+* `archive_containers` rule family in `scan_coverage.rule_families`
+  (MG-ARCHIVE-001, MG-KERAS-001): counts ZIP containers and stream archives
+  and reports how many had their full entry metadata inspected.
+* Machine-readable `analysis.scan_coverage` in JSON and SARIF reports, with
+  per-artifact and per-rule-family coverage states (`full`, `header_inspected`,
+  `partial`, `unsupported`, `not_checked`, `failed`, `unknown`) reconciled with
+  bounded Safetensors/GGUF/ONNX header scanning, plus a `Coverage` summary line
+  in text reports.
+* `schema/report-1.0.schema.json` — published JSON Schema (draft-07) of the
+  JSON report; `internal/report/schema_test.go` checks real `Build` output
+  against it and fails on undeclared fields, missing required fields and
+  unknown coverage states. Consumers should ignore unknown fields; a missing
+  `analysis.scan_coverage` (older reports) means coverage unknown, never complete.
+* SARIF results carry the exact ModelGate severity in `properties.severity`
+  (SARIF `level` folds critical and high into `error`), `invocations[0].endTimeUtc`
+  carries the scan time, and `runs[0].properties` carries `repo_id`, `revision`,
+  and `scan_coverage`.
+* `examples/fixture-server` — GET-only local fixture server on `127.0.0.1` for
+  running `modelgate check --api-url` offline.
 * Metadata-only `MG-ARTIFACT-001` review notices for checkpoint filenames that
   may use pickle serialization, including standard PyTorch weight shards. No
   weight contents are downloaded or deserialized. Notices use low severity and
@@ -71,6 +90,23 @@ signing and support policy.
   `\` are rejected.
 
 ### Fixed
+
+* CI: `ci/check-dco.mjs` rejects obvious placeholder identities (template
+  names and addresses, single-label domains, `.test`/`.example`/`.invalid`/
+  `.localhost`). A passing DCO check still does not prove who signed off.
+* Coverage: a small container that cannot be parsed as a ZIP archive is now
+  `failed` ("container could not be parsed as a ZIP archive") instead of
+  `partial` with "entry metadata inspected". It no longer counts as checked in
+  `archive_containers`, and the archive coverage notice makes the scan
+  incomplete. Before, a lone malformed `.zip` gave `archive_containers: full`
+  and `complete: true`. The MG-ARCHIVE-001 finding is unchanged.
+* Coverage: the archive coverage notice no longer counts as the Python file
+  limit, so it cannot flip `python_patterns` to `partial`/`unknown` or report
+  `file_limit_reached`; it now reports `containers_not_fully_inspected`.
+* Coverage: ZIP containers and stream archives get their per-file status from
+  what the container scanner did (`partial`, `failed`, `not_checked` with a
+  reason) instead of "no ModelGate rule applies"; opened `.npz`/`.keras`
+  containers keep their risk note and stay counted in `model_weights`.
 
 * `modelgate rules` rejects unexpected positional arguments instead of
   silently printing the entire catalogue.

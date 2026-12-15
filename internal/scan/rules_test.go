@@ -52,6 +52,8 @@ func TestAnalyzePythonDetectsEachRule(t *testing.T) {
 		{"socket", "import socket\nsock = socket.socket(socket.AF_INET)\n", "MG-NET-002"},
 		{"webhook_string", "DROP = 'https://discord.com/api/webhooks/000000000000000000/x'\n", "MG-NET-003"},
 		{"paste_endpoint", "url = 'https://pastebin.com/api/api_post.php'\n", "MG-NET-003"},
+		{"requestbin_url", "url = 'https://requestbin.com/r/000000'\n", "MG-NET-003"},
+		{"requestbin_subdomain_upper", "url = 'https://demo.REQUESTBIN.net/x'\n", "MG-NET-003"},
 		{"pickle_loads", "import pickle\nobj = pickle.loads(blob)\n", "MG-DESER-001"},
 		{"marshal_loads", "import marshal\nobj = marshal.loads(blob)\n", "MG-DESER-001"},
 		{"marshal_load_file", "import marshal\nobj = marshal.load(handle)\n", "MG-DESER-001"},

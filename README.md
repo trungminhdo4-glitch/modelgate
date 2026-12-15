@@ -162,7 +162,12 @@ Verfasser und werden von ModelGate nur gelesen, nicht verändert.
 
 * **Semantic Versioning:** `MAJOR.MINOR.PATCH`. The report schema
   (`schema_version`), rule IDs, exit codes and CLI flags are part of the public
-  contract; breaking any of them requires a MAJOR bump.
+  contract; breaking any of them requires a MAJOR bump. The JSON report is
+  described by [`schema/report-1.0.schema.json`](schema/report-1.0.schema.json)
+  (JSON Schema draft-07, checked against real output in the tests). Additive
+  fields stay within 1.x, so consumers should ignore unknown fields. Reports
+  from before per-artifact coverage carry no `analysis.scan_coverage`; a
+  consumer must treat that as *coverage unknown*, never as a complete scan.
 * **Support window (best effort):** each MAJOR line is *intended* to receive
   security fixes for about **6 months** after the next MAJOR release; after
   that it is declared end-of-life (EOL) and receives no further updates,
@@ -255,6 +260,7 @@ internal/hf/          read-only GET-only Hugging Face client and parsers
 internal/pin/         commit-pin diffing
 internal/report/      text, JSON, Sigma and SARIF renderers
 internal/sbom/        CycloneDX 1.6 SBOM builder
+schema/               JSON Schema of the JSON report (embedded for tests)
 internal/testserver/  GET-only fixture endpoint used by the tests
                       (test infrastructure, deliberately outside the
                       coverage gate - see CONTRIBUTING.md)
