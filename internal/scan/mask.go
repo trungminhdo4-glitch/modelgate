@@ -48,6 +48,7 @@ done:
 // insideFExpr is true). It returns the next index to process.
 func maskRange(out []byte, i, n int, insideFExpr bool) int {
 	braceDepth := 0
+	inFormatSpec := false
 	for i < n {
 		c := out[i]
 		switch {
@@ -59,6 +60,14 @@ func maskRange(out []byte, i, n int, insideFExpr bool) int {
 				return i
 			}
 			braceDepth--
+			i++
+		case insideFExpr && braceDepth == 0 && !inFormatSpec && c == ':':
+			inFormatSpec = true
+			i++
+		case insideFExpr && braceDepth == 0 && inFormatSpec:
+			// Inside a Python format_spec (e.g. f"{n:#x}", f"{n:'>10}", f"{n:{w}}"),
+			// '#' is the alternate-form flag and quotes can be fill characters —
+			// neither starts a comment or string literal.
 			i++
 		case c == '#':
 			// Comment: blank everything up to (but not including) the newline.
@@ -105,7 +114,16 @@ func maskTripleString(out []byte, i, n int, q byte, isF bool) int {
 			i += 2
 		case out[i] == '\\':
 			out[i] = ' '
-			if i+1 < n && out[i+1] != '\n' {
+			if i+2 < n && out[i+1] == '\r' && out[i+2] == '\n' {
+				out[i+1] = ' '
+				i += 3
+				continue
+			}
+			if i+1 < n && out[i+1] == '\n' {
+				i += 2
+				continue
+			}
+			if i+1 < n {
 				out[i+1] = ' '
 			}
 			i += 2
@@ -147,7 +165,16 @@ func maskSingleLineString(out []byte, i, n int, q byte, isF bool) int {
 			i += 2
 		case out[i] == '\\':
 			out[i] = ' '
-			if i+1 < n && out[i+1] != '\n' {
+			if i+2 < n && out[i+1] == '\r' && out[i+2] == '\n' {
+				out[i+1] = ' '
+				i += 3
+				continue
+			}
+			if i+1 < n && out[i+1] == '\n' {
+				i += 2
+				continue
+			}
+			if i+1 < n {
 				out[i+1] = ' '
 			}
 			i += 2
