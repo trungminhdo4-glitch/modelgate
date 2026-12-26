@@ -23,7 +23,8 @@ type pyRule struct {
 	Structural  []*regexp.Regexp
 	Raw         []*regexp.Regexp
 	Filter      func(src []byte, start int) bool
-	Loaders     []loader // deserialization calls, see loaders.go
+	Find        func(src []byte) int // offset of the only possible match, or -1
+	Loaders     []loader             // deserialization calls, see loaders.go
 	Remediation string
 	References  []string
 	Keywords    []string
@@ -119,6 +120,16 @@ var pyRules = []pyRule{
 		References:  []string{"https://cwe.mitre.org/data/definitions/95.html"},
 		Keywords:    []string{"b64decode(", "eval(", "exec("},
 		Attack:      []string{"attack.t1059.006"},
+	},
+	{
+		ID:          "MG-ENC-003",
+		Title:       "Source encoding that can hide code",
+		Severity:    finding.SeverityHigh,
+		Find:        unreadableEncoding,
+		Remediation: "Python decodes the file before running it, so the code that runs can differ from the text that was scanned. Decode the file with the declared encoding and review the result; model code should be UTF-8.",
+		References:  []string{"https://peps.python.org/pep-0263/", "https://cwe.mitre.org/data/definitions/506.html"},
+		Keywords:    []string{"coding: utf-7", "coding: utf7", "coding: unicode_escape", "coding: raw_unicode_escape"},
+		Attack:      []string{"attack.t1027"},
 	},
 	{
 		ID:       "MG-NET-001",
@@ -267,6 +278,45 @@ func Rules() []RuleInfo {
 	return out
 }
 
+var (
+	// reCodingLine is the encoding declaration of PEP 263.
+	reCodingLine = regexp.MustCompile(`^[ \t]*#.*?coding[:=][ \t]*([-\w.]+)`)
+	reNoCodeLine = regexp.MustCompile(`^[ \t]*(?:#.*)?\r?$`)
+
+	// reReadableEncoding lists encodings that read every ASCII byte as itself,
+	// whatever precedes it, so the patterns see the code Python runs. Not
+	// readable in that sense: UTF-7, the escape codecs, UTF-16, EBCDIC, and
+	// codecs such as GBK or Shift JIS, where a byte can swallow the quote or
+	// backslash after it.
+	reReadableEncoding = regexp.MustCompile(`^(?:` +
+		`(?:utf-8|latin-1|iso-8859-1|iso-latin-1)(?:-.*)?|utf8|u8|cp65001|` +
+		`(?:us-)?ascii|latin1?|l1|iso-?8859-\d{1,2}|` +
+		`(?:cp|windows-)125[0-8]|cp(?:437|850|852|866)|koi8-[ru]|` +
+		`euc-?(?:jp|kr)|gb2312)$`)
+)
+
+// unreadableEncoding returns the offset of an encoding declaration that can
+// make Python run other code than the text shows, or -1. Like Python it reads
+// the first two lines, and the second only if the first holds no code.
+func unreadableEncoding(src []byte) int {
+	start := 0
+	for range 2 {
+		line, _, _ := bytes.Cut(src[start:], []byte("\n"))
+		if m := reCodingLine.FindSubmatchIndex(line); m != nil {
+			name := strings.ReplaceAll(strings.ToLower(string(line[m[2]:m[3]])), "_", "-")
+			if reReadableEncoding.MatchString(name) {
+				return -1
+			}
+			return start + m[2]
+		}
+		start += len(line) + 1
+		if start >= len(src) || !reNoCodeLine.Match(line) {
+			return -1
+		}
+	}
+	return -1
+}
+
 // AnalyzePython runs every static rule over one Python file. The file is
 // read as bytes only; it is never parsed by an interpreter, imported, or
 // executed in any form.
@@ -345,6 +395,11 @@ func matchRule(rule pyRule, src []byte, views [][]byte) (int, int) {
 		count++
 		if first == -1 || idx < first {
 			first = idx
+		}
+	}
+	if rule.Find != nil {
+		if idx := rule.Find(src); idx >= 0 {
+			consider(idx)
 		}
 	}
 	type hit struct{ pattern, offset int }

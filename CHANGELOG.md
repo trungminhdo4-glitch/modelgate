@@ -11,6 +11,8 @@ signing and support policy.
 
 ### Added
 
+* `MG-ENC-003` (high): the file declares an encoding such as UTF-7 or
+  `unicode_escape`, with which Python can run other code than the text shows.
 * `archive_containers` rule family in `scan_coverage.rule_families`
   (MG-ARCHIVE-001, MG-KERAS-001): counts ZIP containers and stream archives
   and reports how many had their full entry metadata inspected.

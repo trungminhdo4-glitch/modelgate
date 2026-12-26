@@ -50,7 +50,7 @@ Scope of the analysis (v0.1):
 | Cross-repository `auto_map` (`org/repo--module.Class`) | reported as code that is loaded from another repository and not covered by the scan |
 | Repository tree | bounded pagination, traversal/absolute paths, size and file-count limits, unexpected entry types |
 | Checkpoint filenames | metadata-only review notices for pickle-capable naming conventions; artifacts are never downloaded or deserialized |
-| Python sources | `auto_map` targets and, recursively, their relative imports (`from .x import`), under the same file limit; 13 static rules across command execution, dynamic evaluation, obfuscation, networking, unsafe deserialization, dependency confusion |
+| Python sources | `auto_map` targets and, recursively, their relative imports (`from .x import`), under the same file limit; 14 static rules across command execution, dynamic evaluation, obfuscation, networking, unsafe deserialization, dependency confusion |
 | Model card | documented `trust_remote_code` usage |
 | Dataset repos | presence of executable loading scripts |
 | Pinning | delta report between an approved commit SHA and the current revision |

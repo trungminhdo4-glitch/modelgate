@@ -163,6 +163,49 @@ func TestAnalyzePythonReadsLinesLikePython(t *testing.T) {
 	}
 }
 
+func TestAnalyzePythonReportsUnreadableEncoding(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name, src string
+		line      int // 0: no finding
+	}{
+		{"utf-7 runs a hidden eval", "# coding: utf-7\n+AGU-val(x)\n", 1},
+		{"unicode_escape runs a hidden eval", "# coding=unicode_escape\n\\x65val(x)\n", 1},
+		{"second line, editor style", "#!/usr/bin/python\n# -*- coding: UTF_7 -*-\n", 2},
+		{"second line after a blank line", "\n  # vim: set fileencoding=utf7 :\n", 2},
+		{"lone CR and form feed", "# a\r\f# coding: utf-7\r", 2},
+		{"first declaration wins", "# coding: utf-7 coding: utf-8\n", 1},
+		{"first line wins", "# coding: utf-7\n# coding: utf-8\n", 1},
+		{"multi-byte codec can swallow a quote", "# coding: gbk\n", 1},
+		{"unknown name", "# coding: utf-8x\n", 1},
+		{"no declaration", "x = 1\n", 0},
+		{"utf-8", "# -*- coding: utf-8 -*-\n", 0},
+		{"utf-8 with line-end suffix", "# coding: UTF-8-unix\n", 0},
+		{"utf8", "# coding=utf8\n", 0},
+		{"latin-1", "# coding: latin-1\n", 0},
+		{"iso-8859-15", "# coding: iso-8859-15\n", 0},
+		{"windows code page", "# coding: cp1252\n", 0},
+		{"harmless first line wins", "# coding: utf-8\n# coding: utf-7\n", 0},
+		{"second line after code", "x = 1\n# coding: utf-7\n", 0},
+		{"third line", "#\n#\n# coding: utf-7\n", 0},
+		{"not a comment", "coding = 'utf-7'\n", 0},
+		{"space before the colon", "# coding : utf-7\n", 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			line := 0
+			for _, f := range AnalyzePython("m.py", []byte(tc.src)) {
+				if f.Rule == "MG-ENC-003" {
+					line = f.Line
+				}
+			}
+			if line != tc.line {
+				t.Fatalf("MG-ENC-003 at line %d, want %d (0 = none)", line, tc.line)
+			}
+		})
+	}
+}
+
 func TestRelativeImportsReadsLinesLikePython(t *testing.T) {
 	t.Parallel()
 	for _, src := range []string{"x = 1\rfrom .helper import f\r", "\ffrom .helper import f\n", "x = 1\rimport .helper\ry = 2\r"} {
