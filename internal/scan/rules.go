@@ -274,6 +274,7 @@ func AnalyzePython(path string, src []byte) []finding.Finding {
 	if len(src) == 0 {
 		return nil
 	}
+	src = normalizePython(src)
 	views := [][]byte{maskPython(src)}
 	if fstr := maskPythonFStrings(src); !bytes.Equal(fstr, views[0]) {
 		views = append(views, fstr)

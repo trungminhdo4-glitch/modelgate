@@ -1,5 +1,27 @@
 package scan
 
+import "bytes"
+
+// normalizePython returns src with the line structure Python sees: a lone CR
+// ends a line, a form feed is blank, and a byte order mark is skipped. The
+// patterns only know "\n" and spaces, so without this each of the three could
+// hide code. The length is kept, so offsets stay valid. src is not changed.
+func normalizePython(src []byte) []byte {
+	out := bytes.Clone(src)
+	if bytes.HasPrefix(out, []byte("\ufeff")) {
+		copy(out, "   ")
+	}
+	for i, c := range out {
+		switch {
+		case c == '\r' && (i+1 == len(out) || out[i+1] != '\n'):
+			out[i] = '\n'
+		case c == '\f':
+			out[i] = ' '
+		}
+	}
+	return out
+}
+
 // maskPython returns a copy of src in which string literals and comments are
 // replaced by spaces. Length, byte offsets and newline positions are preserved
 // exactly, so a match index in the masked text is also a valid index in the

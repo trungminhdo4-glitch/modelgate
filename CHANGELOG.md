@@ -94,6 +94,8 @@ signing and support policy.
 * Code inside f-string expressions (`f"{os.system(...)}"`) is scanned in addition
   to the code around it. It was blanked like plain string text, so calls hidden
   there were missed.
+* Code after a lone CR, an import after a form feed, and an import right after a
+  byte order mark are scanned. Python runs them, but the rules did not see them.
 * `pin` and the SBOM include every tree entry that is not a directory. An entry
   of another type was missing from both. `pin` also notices a change when a path
   is listed twice.
