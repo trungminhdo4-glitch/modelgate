@@ -436,6 +436,7 @@ var (
 // Parent-package imports ("from ..x") are ignored: transformers does not
 // support them and they could point outside the repository.
 func relativeImports(file string, src []byte) []string {
+	src = normalizePython(src)
 	dir := pathpkg.Dir(file)
 	var out []string
 	for _, re := range []*regexp.Regexp{relImportFrom, relImportPlain} {

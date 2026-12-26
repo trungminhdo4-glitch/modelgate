@@ -134,6 +134,44 @@ func TestAnalyzePythonFStringsHideNothing(t *testing.T) {
 	}
 }
 
+// Python also ends a line at a lone CR, ignores a form feed in the indentation
+// and skips a byte order mark. None of them may hide code.
+func TestAnalyzePythonReadsLinesLikePython(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name, src, rule string
+		line            int
+	}{
+		{"lone CR ends a comment", "# x\reval(a)\n", "MG-EXEC-001", 2},
+		{"lone CR before an import", "x = 1\rfrom yaml import load as l\rl(x)\r", "MG-DESER-001", 3},
+		{"CRLF is one line end", "# x\r\n# y\r\neval(a)\r\n", "MG-EXEC-001", 3},
+		{"CR CR LF is two line ends", "# x\r\r\neval(a)\n", "MG-EXEC-001", 3},
+		{"form feed before an import", "\ffrom yaml import load as l\nl(x)\n", "MG-DESER-001", 2},
+		{"byte order mark before an import", "\ufefffrom yaml import load as l\nl(x)\n", "MG-DESER-001", 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src := []byte(tc.src)
+			got := AnalyzePython("m.py", src)
+			if len(got) != 1 || got[0].Rule != tc.rule || got[0].Line != tc.line {
+				t.Fatalf("want %s at line %d, got %+v", tc.rule, tc.line, got)
+			}
+			if string(src) != tc.src {
+				t.Fatalf("input was changed: %q", src)
+			}
+		})
+	}
+}
+
+func TestRelativeImportsReadsLinesLikePython(t *testing.T) {
+	t.Parallel()
+	for _, src := range []string{"x = 1\rfrom .helper import f\r", "\ffrom .helper import f\n", "x = 1\rimport .helper\ry = 2\r"} {
+		if got := relativeImports("m.py", []byte(src)); len(got) != 1 || got[0] != "helper.py" {
+			t.Fatalf("helper.py not found for %q: %v", src, got)
+		}
+	}
+}
+
 func TestAnalyzePythonFStringTextStaysQuiet(t *testing.T) {
 	t.Parallel()
 	for _, src := range []string{`x = f"{{os.system('id')}}"`, `x = f"os.system('id') {n}"`, `x = f"{n:os.system(1)}"`} {
