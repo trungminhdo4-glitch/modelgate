@@ -146,7 +146,7 @@ func Build(res *scan.Result, opts Options) *BOM {
 
 	entries := make([]scanFile, 0, len(res.Tree))
 	for _, e := range res.Tree {
-		if e.Type == "file" {
+		if e.Type != "directory" {
 			sf := scanFile{path: e.Path, oid: e.OID, size: e.Size}
 			if e.LFS != nil {
 				sf.lfsOID = e.LFS.OID

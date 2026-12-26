@@ -99,6 +99,16 @@ func TestBuildComponentsAndHashes(t *testing.T) {
 	}
 }
 
+func TestBuildListsEntriesOfUnknownType(t *testing.T) {
+	t.Parallel()
+	res := fixtureResult()
+	res.Tree = []hf.TreeEntry{{Type: "blob", Path: "helper.py", OID: "aaa"}, {Type: "directory", Path: "sub"}}
+	bom := Build(res, Options{Timestamp: fixedTime})
+	if len(bom.Components) != 1 || bom.Components[0].Name != "helper.py" {
+		t.Fatalf("components = %+v", bom.Components)
+	}
+}
+
 func TestBuildVulnerabilities(t *testing.T) {
 	t.Parallel()
 	bom := Build(fixtureResult(), Options{Timestamp: fixedTime})

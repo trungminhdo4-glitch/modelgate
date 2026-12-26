@@ -106,6 +106,51 @@ text = "b64decode('aGk=') and requests.post('http://x.invalid')"
 	}
 }
 
+// Each source is valid Python that runs the call; none may hide it.
+func TestAnalyzePythonFStringsHideNothing(t *testing.T) {
+	t.Parallel()
+	cases := []struct{ name, src, rule string }{
+		{"call in expression", `x = f"{os.system('id')}"`, "MG-CMD-001"},
+		{"call in nested format spec", `x = f"{n:>{eval(c)}}"`, "MG-EXEC-001"},
+		{"code after doubled brace in spec", "x = f\"\"\"{s:{w}{{<5}\"\"\"\nos.system('id')\n", "MG-CMD-001"},
+		{"closing parenthesis as fill", `np.load(f"{n:)>10}", allow_pickle=True)`, "MG-DESER-001"},
+		{"opening parenthesis as fill", "torch.load(f\"{n:(<10}\")\ntorch.load(q, weights_only=True)\n", "MG-DESER-002"},
+		{"safe argument only inside the string", `torch.load(f"{dict(weights_only=True) and p}")`, "MG-DESER-002"},
+		{"safe loader only inside the string", `yaml.load(f"{SafeLoader}")`, "MG-DESER-001"},
+		{"newline and hash in spec", "x = f'{x:5\n#}{\"\"\"\n}'\nos.system(\"id\")\n", "MG-CMD-001"},
+		{"dot before the next field", `x = f"{1.}{eval(c)}"`, "MG-EXEC-001"},
+		{"ellipsis before the next field", `x = f"{...}{pickle.loads(c)}"`, "MG-DESER-001"},
+		{"dot in spec before the next field", `x = f"{x:.}{pickle.loads(c)}"`, "MG-DESER-001"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, f := range AnalyzePython("m.py", []byte(tc.src)) {
+				if f.Rule == tc.rule {
+					return
+				}
+			}
+			t.Fatalf("%s not reported for %q", tc.rule, tc.src)
+		})
+	}
+}
+
+func TestAnalyzePythonFStringTextStaysQuiet(t *testing.T) {
+	t.Parallel()
+	for _, src := range []string{`x = f"{{os.system('id')}}"`, `x = f"os.system('id') {n}"`, `x = f"{n:os.system(1)}"`} {
+		if got := AnalyzePython("m.py", []byte(src)); len(got) != 0 {
+			t.Fatalf("unexpected findings for %q: %+v", src, got)
+		}
+	}
+}
+
+func TestAnalyzePythonCountsFStringCallsOnce(t *testing.T) {
+	t.Parallel()
+	got := AnalyzePython("m.py", []byte("eval(a)\nx = f\"{eval(b)}\"\n"))
+	if len(got) != 1 || !strings.Contains(got[0].Message, "2 occurrence(s)") {
+		t.Fatalf("want one finding with 2 occurrences, got %+v", got)
+	}
+}
+
 func TestAnalyzePythonCleanFixtureHasNoFindings(t *testing.T) {
 	t.Parallel()
 	src := `"""Clean fixture model."""

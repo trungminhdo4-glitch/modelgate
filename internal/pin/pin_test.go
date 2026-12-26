@@ -71,3 +71,22 @@ func TestDiffFindingsEmpty(t *testing.T) {
 		t.Fatalf("added=%v resolved=%v", added, resolved)
 	}
 }
+
+func TestDiffTreesSeesEveryEntryOfADuplicatedPath(t *testing.T) {
+	t.Parallel()
+	pinned := []hf.TreeEntry{{Type: "file", Path: "a.py", OID: "old"}}
+	current := []hf.TreeEntry{{Type: "file", Path: "a.py", OID: "new"}, {Type: "blob", Path: "a.py", OID: "old"}}
+	if got := DiffTrees(pinned, current); len(got) != 1 || got[0].Change != ChangeModified {
+		t.Fatalf("expected the changed file entry to be reported, got %+v", got)
+	}
+}
+
+func TestDiffTreesIncludesNonDirectoryUnknownTypes(t *testing.T) {
+	t.Parallel()
+	pinned := []hf.TreeEntry{{Type: "blob", Path: "helper.py", OID: "aaa"}}
+	current := []hf.TreeEntry{{Type: "blob", Path: "helper.py", OID: "bbb"}}
+	got := DiffTrees(pinned, current)
+	if len(got) != 1 || got[0] != (FileChange{Path: "helper.py", Change: ChangeModified}) {
+		t.Fatalf("expected non-directory entry change to be tracked, got %+v", got)
+	}
+}

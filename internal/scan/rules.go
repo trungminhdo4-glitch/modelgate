@@ -1,6 +1,7 @@
 package scan
 
 import (
+	"bytes"
 	"fmt"
 	"regexp"
 	"sort"
@@ -273,7 +274,10 @@ func AnalyzePython(path string, src []byte) []finding.Finding {
 	if len(src) == 0 {
 		return nil
 	}
-	masked := maskPython(src)
+	views := [][]byte{maskPython(src)}
+	if fstr := maskPythonFStrings(src); !bytes.Equal(fstr, views[0]) {
+		views = append(views, fstr)
+	}
 	lines := newLineIndex(src)
 
 	var out []finding.Finding
@@ -291,7 +295,7 @@ func AnalyzePython(path string, src []byte) []finding.Finding {
 		if rule.ID == "MG-ENC-002" {
 			continue // chain rule is evaluated after the individual rules
 		}
-		count, first := matchRule(rule, src, masked)
+		count, first := matchRule(rule, src, views)
 		if count == 0 {
 			continue
 		}
@@ -331,8 +335,9 @@ func AnalyzePython(path string, src []byte) []finding.Finding {
 }
 
 // matchRule returns the number of matches and the index of the first match
-// across structural (masked) and raw (string content) patterns.
-func matchRule(rule pyRule, src, masked []byte) (int, int) {
+// across structural (masked) and raw (string content) patterns. A structural
+// match found in several masked views of the file counts once.
+func matchRule(rule pyRule, src []byte, views [][]byte) (int, int) {
 	count := 0
 	first := -1
 	consider := func(idx int) {
@@ -341,22 +346,32 @@ func matchRule(rule pyRule, src, masked []byte) (int, int) {
 			first = idx
 		}
 	}
-	for _, re := range rule.Structural {
-		for _, loc := range re.FindAllIndex(masked, -1) {
-			if rule.Filter != nil && !rule.Filter(masked, loc[0]) {
-				continue
+	type hit struct{ pattern, offset int }
+	seen := map[hit]bool{}
+	considerOnce := func(pattern, idx int) {
+		if h := (hit{pattern, idx}); !seen[h] {
+			seen[h] = true
+			consider(idx)
+		}
+	}
+	for _, masked := range views {
+		for p, re := range rule.Structural {
+			for _, loc := range re.FindAllIndex(masked, -1) {
+				if rule.Filter != nil && !rule.Filter(masked, loc[0]) {
+					continue
+				}
+				considerOnce(p, loc[0])
 			}
-			consider(loc[0])
+		}
+		if len(rule.Loaders) > 0 {
+			for _, idx := range loaderCallSites(masked, rule.Loaders) {
+				considerOnce(-1, idx)
+			}
 		}
 	}
 	for _, re := range rule.Raw {
 		for _, loc := range re.FindAllIndex(src, -1) {
 			consider(loc[0])
-		}
-	}
-	if len(rule.Loaders) > 0 {
-		for _, idx := range loaderCallSites(masked, rule.Loaders) {
-			consider(idx)
 		}
 	}
 	return count, first
