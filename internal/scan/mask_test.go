@@ -92,3 +92,46 @@ func FuzzMaskPython(f *testing.F) {
 		}
 	})
 }
+
+func TestMaskPythonPreservesFStringExpressions(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		src  string
+		want string
+		hide string
+	}{
+		{"simple f-string", `x = f"{os.system('id')}"`, "os.system(", "secret"},
+		{"fr-string", `x = fr"val={os.system('id')}"`, "os.system(", "val="},
+		{"triple f-string", "x = f\"\"\"line\n{os.system('id')}\n\"\"\"", "os.system(", "line"},
+		{"nested braces", `x = f"{ {'a': os.system('id')} }"`, "os.system(", "'a'"},
+		{"escaped double brace", `x = f"{{os.system('id')}}"`, "", "os.system("},
+		{"plain string stays masked", `x = "{os.system('id')}"`, "", "os.system("},
+		{"identifier ending in f is not f-string", `def foo(): pass; y = ref"os.system('id')"`, "", "os.system("},
+		{"format spec hash does not comment out rest of line", `x = f"{n:#x}"; os.system("id")`, "os.system(", ""},
+		{"format spec single quote fill char does not mask rest of line", `x = f"{n:'>10}" + os.system("id")`, "os.system(", ""},
+		{"format spec double quote fill char does not mask rest of line", `x = f'{n:">10}' + os.system('id')`, "os.system(", ""},
+		{"slice colon does not start a format spec", `x = f"{a[1:]['}'] + os.system('id')}"`, "os.system(", ""},
+		{"lambda colon does not start a format spec", `x = f"{(lambda: '}' + os.system('id'))()}"`, "os.system(", ""},
+		{"backslash does not escape a brace", `x = f"\{os.system('id')}"`, "os.system(", ""},
+		{"backslash does not escape a brace in a raw string", `x = rf"\{os.system('id')}"`, "os.system(", ""},
+		{"backslash does not escape a brace in a triple string", `x = f"""\{os.system('id')}"""`, "os.system(", ""},
+		{"backslash before a doubled brace", `x = f"\{{os.system('id')}}"`, "", "os.system("},
+		{"nested field has its own format spec", `x = f"{n:{w:#{os.system('id')}}}"`, "os.system(", ""},
+		{"crlf line continuation keeps string masked", "x = \"\\\r\nos.system('id')\"\n", "", "os.system("},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := maskPython([]byte(tc.src))
+			if !sameShape([]byte(tc.src), got) {
+				t.Fatalf("shape changed for %q: got %q", tc.src, got)
+			}
+			if tc.want != "" && !bytes.Contains(got, []byte(tc.want)) {
+				t.Fatalf("expected %q to stay visible in masked %q (from %q)", tc.want, got, tc.src)
+			}
+			if tc.hide != "" && bytes.Contains(got, []byte(tc.hide)) {
+				t.Fatalf("expected %q to be masked in %q (from %q)", tc.hide, got, tc.src)
+			}
+		})
+	}
+}
