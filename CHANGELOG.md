@@ -91,6 +91,10 @@ signing and support policy.
 
 ### Fixed
 
+* Code inside f-string expressions (`f"{os.system(...)}"`) is scanned. It was
+  blanked like plain string text, so calls hidden there were missed.
+* `pin` compares every tree entry that is not a directory. A changed entry of
+  another type was not reported.
 * CI: `ci/check-dco.mjs` rejects obvious placeholder identities (template
   names and addresses, single-label domains, `.test`/`.example`/`.invalid`/
   `.localhost`). A passing DCO check still does not prove who signed off.
