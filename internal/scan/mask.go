@@ -1,20 +1,34 @@
 package scan
 
-// maskPython returns a copy of src in which string literals (except embedded
-// Python expression holes inside f-strings) and comments are replaced by
-// spaces. Length, byte offsets and newline positions are preserved exactly,
-// so a match index in the masked text is also a valid index in the original
-// source. Structural pattern rules run on the masked text, which keeps
-// examples inside comments and plain strings from firing while still catching
-// executable expressions inside f"{...}".
+// maskPython returns a copy of src in which string literals and comments are
+// replaced by spaces. Length, byte offsets and newline positions are preserved
+// exactly, so a match index in the masked text is also a valid index in the
+// original source. Structural pattern rules run on the masked text, which
+// keeps examples inside comments and strings from firing.
 //
 // The masker never executes or imports anything; it is a pure byte-level
 // transformation and therefore safe on untrusted model code.
 func maskPython(src []byte) []byte {
 	out := make([]byte, len(src))
 	copy(out, src)
-	maskRange(out, 0, len(out), false)
+	masker{out: out}.code(0, false)
 	return out
+}
+
+// maskPythonFStrings is maskPython, except that the expressions inside
+// f-strings stay visible, because Python runs them. The rules use it in
+// addition to maskPython, never instead: f-string syntax differs between
+// Python versions, and a misread one must not hide the code around it.
+func maskPythonFStrings(src []byte) []byte {
+	out := make([]byte, len(src))
+	copy(out, src)
+	masker{out: out, fstrings: true}.code(0, false)
+	return out
+}
+
+type masker struct {
+	out      []byte
+	fstrings bool // keep f-string expressions visible
 }
 
 // isFStringPrefix reports whether the quote opening at qIdx is preceded by a
@@ -44,34 +58,23 @@ done:
 	return true
 }
 
-// maskRange masks code from index i up to n (or until an unmatched '}' when
-// insideFExpr is true). It returns the next index to process.
-func maskRange(out []byte, i, n int, insideFExpr bool) int {
+// code masks code from index i to the end, or until the unmatched '}' that
+// ends an f-string expression when inExpr is true. It returns the next index
+// to process.
+func (m masker) code(i int, inExpr bool) int {
+	out, n := m.out, len(m.out)
 	depth := 0 // open (, [ and { inside the expression
-	inFormatSpec := false
 	for i < n {
 		c := out[i]
 		switch {
-		case inFormatSpec && c == '{':
-			// A nested field (f"{n:{w}}") may have a format spec of its own.
-			i = maskRange(out, i+1, n, true)
-			if i < n {
-				i++
-			}
-		case insideFExpr && depth == 0 && c == '}':
+		case inExpr && depth == 0 && c == '}':
 			return i
-		case inFormatSpec:
-			// Inside a Python format_spec (e.g. f"{n:#x}", f"{n:'>10}"), '#' is
-			// the alternate-form flag and quotes can be fill characters: neither
-			// starts a comment or string literal.
+		case inExpr && depth == 0 && c == ':':
+			return m.formatSpec(i)
+		case inExpr && (c == '(' || c == '[' || c == '{'):
+			depth++ // the colon of a slice or lambda starts no format spec
 			i++
-		case insideFExpr && depth == 0 && c == ':':
-			inFormatSpec = true
-			i++
-		case insideFExpr && (c == '(' || c == '[' || c == '{'):
-			depth++ // the colon of a slice or lambda is not a format spec
-			i++
-		case insideFExpr && (c == ')' || c == ']' || c == '}'):
+		case inExpr && (c == ')' || c == ']' || c == '}'):
 			if depth > 0 {
 				depth--
 			}
@@ -84,12 +87,12 @@ func maskRange(out []byte, i, n int, insideFExpr bool) int {
 			}
 		case c == '"' || c == '\'':
 			q := c
-			fstr := isFStringPrefix(out, i)
+			fstr := m.fstrings && isFStringPrefix(out, i)
 			if i+2 < n && out[i+1] == q && out[i+2] == q {
-				i = maskTripleString(out, i, n, q, fstr)
+				i = m.tripleString(i, q, fstr)
 				continue
 			}
-			i = maskSingleLineString(out, i, n, q, fstr)
+			i = m.singleLineString(i, q, fstr)
 		default:
 			i++
 		}
@@ -97,9 +100,46 @@ func maskRange(out []byte, i, n int, insideFExpr bool) int {
 	return i
 }
 
-// maskTripleString masks a ”' or """ literal starting at i and returns the
+// field masks the f-string replacement field whose '{' is at i and returns the
+// index after its '}'. The braces become commas: a blank would let the text
+// before the field ("1." or a name) run into the expression.
+func (m masker) field(i int) int {
+	m.out[i] = ','
+	i = m.code(i+1, true)
+	if i < len(m.out) {
+		m.out[i] = ','
+		i++
+	}
+	return i
+}
+
+// formatSpec blanks a format spec from its ':' up to, not including, the '}'
+// that ends the field. Its text is no code: '#', quotes and parentheses can be
+// fill characters. Only nested fields (f"{n:{w}}") stay visible.
+func (m masker) formatSpec(i int) int {
+	out, n := m.out, len(m.out)
+	for i < n && out[i] != '}' {
+		if out[i] == '{' {
+			i = m.field(i)
+			// Python reads a doubled brace right after a nested field as text.
+			for i+1 < n && out[i] == '{' && out[i+1] == '{' {
+				out[i], out[i+1] = ' ', ' '
+				i += 2
+			}
+			continue
+		}
+		if out[i] != '\n' {
+			out[i] = ' '
+		}
+		i++
+	}
+	return i
+}
+
+// tripleString masks a ”' or """ literal starting at i and returns the
 // index just after it (or end of input if it is never terminated).
-func maskTripleString(out []byte, i, n int, q byte, isF bool) int {
+func (m masker) tripleString(i int, q byte, isF bool) int {
+	out, n := m.out, len(m.out)
 	out[i], out[i+1], out[i+2] = ' ', ' ', ' '
 	i += 3
 	for i < n {
@@ -110,12 +150,7 @@ func maskTripleString(out []byte, i, n int, q byte, isF bool) int {
 				i += 2
 				continue
 			}
-			out[i] = ' '
-			i = maskRange(out, i+1, n, true)
-			if i < n && out[i] == '}' {
-				out[i] = ' '
-				i++
-			}
+			i = m.field(i)
 		case isF && out[i] == '}' && i+1 < n && out[i+1] == '}':
 			out[i], out[i+1] = ' ', ' '
 			i += 2
@@ -151,10 +186,11 @@ func maskTripleString(out []byte, i, n int, q byte, isF bool) int {
 	return i
 }
 
-// maskSingleLineString masks a single-quoted literal starting at i. Python
+// singleLineString masks a single-quoted literal starting at i. Python
 // forbids an unescaped newline inside such literals, so masking stops at the
 // newline and leaves it in place (malformed input must not break line math).
-func maskSingleLineString(out []byte, i, n int, q byte, isF bool) int {
+func (m masker) singleLineString(i int, q byte, isF bool) int {
+	out, n := m.out, len(m.out)
 	out[i] = ' '
 	i++
 	for i < n {
@@ -165,12 +201,7 @@ func maskSingleLineString(out []byte, i, n int, q byte, isF bool) int {
 				i += 2
 				continue
 			}
-			out[i] = ' '
-			i = maskRange(out, i+1, n, true)
-			if i < n && out[i] == '}' {
-				out[i] = ' '
-				i++
-			}
+			i = m.field(i)
 		case isF && out[i] == '}' && i+1 < n && out[i+1] == '}':
 			out[i], out[i+1] = ' ', ' '
 			i += 2

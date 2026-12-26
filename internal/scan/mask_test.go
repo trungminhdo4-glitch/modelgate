@@ -87,13 +87,13 @@ func FuzzMaskPython(f *testing.F) {
 	}
 	f.Fuzz(func(t *testing.T, src []byte) {
 		out := maskPython(src)
-		if !sameShape(src, out) {
+		if !sameShape(src, out) || !sameShape(src, maskPythonFStrings(src)) {
 			t.Fatalf("shape changed for %q", src)
 		}
 	})
 }
 
-func TestMaskPythonPreservesFStringExpressions(t *testing.T) {
+func TestMaskPythonFStringsPreservesExpressions(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
 		name string
@@ -122,7 +122,7 @@ func TestMaskPythonPreservesFStringExpressions(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := maskPython([]byte(tc.src))
+			got := maskPythonFStrings([]byte(tc.src))
 			if !sameShape([]byte(tc.src), got) {
 				t.Fatalf("shape changed for %q: got %q", tc.src, got)
 			}

@@ -39,12 +39,12 @@ func DiffTrees(pinned, current []hf.TreeEntry) []FileChange {
 	newFiles := map[string]string{}
 	for _, e := range pinned {
 		if e.Type != "directory" {
-			oldFiles[e.Path] = e.OID
+			oldFiles[e.Path] += e.OID + "\n" // a path may be listed twice
 		}
 	}
 	for _, e := range current {
 		if e.Type != "directory" {
-			newFiles[e.Path] = e.OID
+			newFiles[e.Path] += e.OID + "\n"
 		}
 	}
 	var out []FileChange
