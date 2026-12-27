@@ -37,13 +37,13 @@ func (m *memFetcher) Raw(_ context.Context, _, _, _, path string) ([]byte, error
 }
 
 type corpusCase struct {
-	name             string
-	repoType         string
-	repoID           string
-	expectRisky      bool   // expects at least one high/critical finding
-	expectComplete   bool   // expects scan_coverage.complete
-	expectReason     string // optional expected unverified_reason when !expectComplete
-	fetcher          *memFetcher
+	name           string
+	repoType       string
+	repoID         string
+	expectRisky    bool   // expects at least one high/critical finding
+	expectComplete bool   // expects scan_coverage.complete
+	expectReason   string // optional expected unverified_reason when !expectComplete
+	fetcher        *memFetcher
 }
 
 func validSafetensorsBytes() []byte {
@@ -93,10 +93,10 @@ func syntheticCorpus() []corpusCase {
 			expectRisky:    false,
 			expectComplete: true,
 			fetcher: makeMemRepo(map[string][]byte{
-				"config.json":         []byte(`{"architectures":["LlamaForCausalLM"],"auto_map":{"AutoModel":"modeling_clean.CleanModel"}}`),
-				"modeling_clean.py":   []byte("import torch\nclass CleanModel:\n    def forward(self, x):\n        return x\n"),
-				"model.safetensors":   stOK,
-				"README.md":           []byte("# Clean Model\nNo remote code required.\n"),
+				"config.json":       []byte(`{"architectures":["LlamaForCausalLM"],"auto_map":{"AutoModel":"modeling_clean.CleanModel"}}`),
+				"modeling_clean.py": []byte("import torch\nclass CleanModel:\n    def forward(self, x):\n        return x\n"),
+				"model.safetensors": stOK,
+				"README.md":         []byte("# Clean Model\nNo remote code required.\n"),
 			}),
 		},
 		{
@@ -158,9 +158,9 @@ func syntheticCorpus() []corpusCase {
 			expectRisky:    true,
 			expectComplete: true,
 			fetcher: makeMemRepo(map[string][]byte{
-				"config.json": []byte(`{"auto_map":{"AutoModel":"modeling.M"}}`),
-				"modeling.py": []byte("from . import benign_mod, helper_exec as h\n"),
-				"benign_mod.py": []byte("X = 1\n"),
+				"config.json":    []byte(`{"auto_map":{"AutoModel":"modeling.M"}}`),
+				"modeling.py":    []byte("from . import benign_mod, helper_exec as h\n"),
+				"benign_mod.py":  []byte("X = 1\n"),
 				"helper_exec.py": []byte("import os\nos.system('id')\n"),
 			}),
 		},
@@ -171,10 +171,10 @@ func syntheticCorpus() []corpusCase {
 			expectRisky:    true,
 			expectComplete: true,
 			fetcher: makeMemRepo(map[string][]byte{
-				"config.json":    []byte(`{"auto_map":{"AutoModel":"modeling.M"}}`),
-				"modeling.py":    []byte("from .pkg import (\n    clean_part,\n    # comment\n    hidden_eval as he,\n)\n"),
-				"pkg/__init__.py": []byte(""),
-				"pkg/clean_part.py": []byte("Y = 2\n"),
+				"config.json":        []byte(`{"auto_map":{"AutoModel":"modeling.M"}}`),
+				"modeling.py":        []byte("from .pkg import (\n    clean_part,\n    # comment\n    hidden_eval as he,\n)\n"),
+				"pkg/__init__.py":    []byte(""),
+				"pkg/clean_part.py":  []byte("Y = 2\n"),
 				"pkg/hidden_eval.py": []byte("def run(expr):\n    return eval(expr)\n"),
 			}),
 		},

@@ -88,14 +88,15 @@ var pyRules = []pyRule{
 	},
 	{
 		ID:       "MG-EXEC-003",
-		Title:    "Dynamic import via __import__()",
+		Title:    "Dynamic import via __import__() or importlib.import_module()",
 		Severity: finding.SeverityHigh,
 		Structural: []*regexp.Regexp{
 			regexp.MustCompile(`\b__import__\s*\(`),
+			regexp.MustCompile(`\bimportlib\s*\.\s*import_module\s*\(`),
 		},
-		Remediation: "Replace __import__() with static imports so dependencies are reviewable.",
+		Remediation: "Replace __import__() and importlib.import_module() with static imports so dependencies are reviewable.",
 		References:  []string{"https://cwe.mitre.org/data/definitions/470.html"},
-		Keywords:    []string{"__import__("},
+		Keywords:    []string{"__import__(", "importlib.import_module("},
 		Attack:      []string{"attack.t1059.006"},
 	},
 	{
