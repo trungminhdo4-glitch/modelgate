@@ -492,6 +492,13 @@ func TestRelativeImportsHardenedForms(t *testing.T) {
 			want:      []string{"helper.py", "payload.py"},
 		},
 		{
+			name:      "wildcard-package-init",
+			file:      "sub/m.py",
+			src:       "from .pkg import *\n",
+			want:      []string{"sub/pkg.py", "sub/pkg/__init__.py"},
+			forbidden: []string{"sub/pkg/*.py"},
+		},
+		{
 			name:      "parent-package-ignored",
 			file:      "sub/m.py",
 			src:       "from .. import secret\nfrom ..parent import evil\nfrom . . import sneaky\n",

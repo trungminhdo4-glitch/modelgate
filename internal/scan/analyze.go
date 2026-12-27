@@ -450,10 +450,8 @@ func relativeImports(file string, src []byte) []string {
 		out = append(out,
 			pathpkg.Join(dir, dotted+".py"),
 			pathpkg.Join(dir, slash+".py"),
+			pathpkg.Join(dir, slash, "__init__.py"),
 		)
-		if strings.Contains(dotted, ".") {
-			out = append(out, pathpkg.Join(dir, slash, "__init__.py"))
-		}
 	}
 	addSubmodule := func(base, name string) {
 		if name == "" || name == "*" {
