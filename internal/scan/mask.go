@@ -101,6 +101,21 @@ func (m masker) code(i int, inExpr bool) int {
 				depth--
 			}
 			i++
+		case c == '\\':
+			// Explicit line joining (Python Language Reference §2.1.5):
+			// a backslash before a line end joins logical lines without
+			// moving the newline, so line numbers and byte length stay exact.
+			if i+2 < n && out[i+1] == '\r' && out[i+2] == '\n' {
+				out[i], out[i+1] = ' ', ' '
+				i += 3
+				continue
+			}
+			if i+1 < n && out[i+1] == '\n' {
+				out[i] = ' '
+				i += 2
+				continue
+			}
+			i++
 		case c == '#':
 			// Comment: blank everything up to (but not including) the newline.
 			for i < n && out[i] != '\n' {

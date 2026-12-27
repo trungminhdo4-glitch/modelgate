@@ -39,9 +39,9 @@ var pyRules = []pyRule{
 		Title:    "Shell command execution via the os module",
 		Severity: finding.SeverityCritical,
 		Structural: []*regexp.Regexp{
-			regexp.MustCompile(`\bos\.(system|popen)\s*\(`),
-			regexp.MustCompile(`\bos\.exec\w*\s*\(`),
-			regexp.MustCompile(`\bos\.spawn\w*\s*\(`),
+			regexp.MustCompile(`\bos\s*\.\s*(system|popen)\s*\(`),
+			regexp.MustCompile(`\bos\s*\.\s*exec\w*\s*\(`),
+			regexp.MustCompile(`\bos\s*\.\s*spawn\w*\s*\(`),
 		},
 		Remediation: "Remove OS command execution from model code, or vendor and review the file before enabling trust_remote_code.",
 		References:  []string{"https://cwe.mitre.org/data/definitions/78.html", "https://attack.mitre.org/techniques/T1059/006/"},
@@ -53,7 +53,7 @@ var pyRules = []pyRule{
 		Title:    "Shell command execution via subprocess",
 		Severity: finding.SeverityCritical,
 		Structural: []*regexp.Regexp{
-			regexp.MustCompile(`\bsubprocess\.(Popen|run|call|check_output|check_call|getoutput|getstatusoutput)\s*\(`),
+			regexp.MustCompile(`\bsubprocess\s*\.\s*(Popen|run|call|check_output|check_call|getoutput|getstatusoutput)\s*\(`),
 		},
 		Remediation: "Remove subprocess calls from model code, or vendor and review the file before enabling trust_remote_code.",
 		References:  []string{"https://cwe.mitre.org/data/definitions/78.html", "https://attack.mitre.org/techniques/T1059/006/"},
@@ -104,8 +104,8 @@ var pyRules = []pyRule{
 		Severity: finding.SeverityHigh,
 		Structural: []*regexp.Regexp{
 			regexp.MustCompile(`\bb64decode\s*\(`),
-			regexp.MustCompile(`\bbase64\.decodebytes\s*\(`),
-			regexp.MustCompile(`\bbinascii\.a2b_base64\s*\(`),
+			regexp.MustCompile(`\bbase64\s*\.\s*decodebytes\s*\(`),
+			regexp.MustCompile(`\bbinascii\s*\.\s*a2b_base64\s*\(`),
 		},
 		Remediation: "Review the decoded blob. Encoded payloads inside remote model code are a documented malware pattern.",
 		References:  []string{"https://cwe.mitre.org/data/definitions/506.html"},
@@ -136,13 +136,13 @@ var pyRules = []pyRule{
 		Title:    "Outbound data transmission (exfiltration path)",
 		Severity: finding.SeverityHigh,
 		Structural: []*regexp.Regexp{
-			regexp.MustCompile(`\brequests\.(post|put|patch)\s*\(`),
-			regexp.MustCompile(`\bhttpx\.(post|put|patch)\s*\(`),
-			regexp.MustCompile(`\bhttp\.client\.(HTTP|HTTPS)Connection\s*\(`),
-			regexp.MustCompile(`\.sendmail\s*\(`),
-			regexp.MustCompile(`\.storbinary\s*\(`),
-			regexp.MustCompile(`\.storlines\s*\(`),
-			regexp.MustCompile(`\.sendall\s*\(`),
+			regexp.MustCompile(`\brequests\s*\.\s*(post|put|patch)\s*\(`),
+			regexp.MustCompile(`\bhttpx\s*\.\s*(post|put|patch)\s*\(`),
+			regexp.MustCompile(`\bhttp\s*\.\s*client\s*\.\s*(HTTP|HTTPS)Connection\s*\(`),
+			regexp.MustCompile(`\.\s*sendmail\s*\(`),
+			regexp.MustCompile(`\.\s*storbinary\s*\(`),
+			regexp.MustCompile(`\.\s*storlines\s*\(`),
+			regexp.MustCompile(`\.\s*sendall\s*\(`),
 		},
 		Remediation: "Model code must not send data outbound. Remove the call or block egress for the loading process.",
 		References:  []string{"https://attack.mitre.org/techniques/T1041/", "https://cwe.mitre.org/data/definitions/200.html"},
@@ -154,12 +154,12 @@ var pyRules = []pyRule{
 		Title:    "Outbound network client usage",
 		Severity: finding.SeverityMedium,
 		Structural: []*regexp.Regexp{
-			regexp.MustCompile(`\burllib\.request\.urlopen\s*\(`),
-			regexp.MustCompile(`\bsocket\.socket\s*\(`),
-			regexp.MustCompile(`\baiohttp\.ClientSession\s*\(`),
-			regexp.MustCompile(`\bhttpx\.AsyncClient\s*\(`),
-			regexp.MustCompile(`\bftplib\.FTP\s*\(`),
-			regexp.MustCompile(`\bsmtplib\.SMTP\b`),
+			regexp.MustCompile(`\burllib\s*\.\s*request\s*\.\s*urlopen\s*\(`),
+			regexp.MustCompile(`\bsocket\s*\.\s*socket\s*\(`),
+			regexp.MustCompile(`\baiohttp\s*\.\s*ClientSession\s*\(`),
+			regexp.MustCompile(`\bhttpx\s*\.\s*AsyncClient\s*\(`),
+			regexp.MustCompile(`\bftplib\s*\.\s*FTP\s*\(`),
+			regexp.MustCompile(`\bsmtplib\s*\.\s*SMTP\b`),
 		},
 		Remediation: "Confirm the network access is required for model operation; prefer offline artifacts.",
 		References:  []string{"https://attack.mitre.org/techniques/T1095/"},
@@ -215,7 +215,7 @@ var pyRules = []pyRule{
 		Title:    "Native library loading via ctypes",
 		Severity: finding.SeverityMedium,
 		Structural: []*regexp.Regexp{
-			regexp.MustCompile(`\bctypes\.(CDLL|WinDLL|windll|cdll)\s*\(`),
+			regexp.MustCompile(`\bctypes\s*\.\s*(CDLL|WinDLL|windll|cdll)\s*\(`),
 		},
 		Remediation: "Review why the model loads native libraries at runtime.",
 		References:  []string{"https://cwe.mitre.org/data/definitions/114.html"},
@@ -225,8 +225,9 @@ var pyRules = []pyRule{
 }
 
 // builtinCallFilter accepts a bare call like eval(...) but ignores method
-// calls such as model.eval() or cursor.exec(...), which are common in
-// legitimate code. Only an explicit builtins receiver counts.
+// calls such as model.eval() or cursor.exec(...) and definitions such as
+// "def eval(self):", which are common in legitimate code. Only an explicit
+// builtins receiver counts.
 func builtinCallFilter(name string) func(src []byte, start int) bool {
 	allowed := map[string]bool{"builtins": true, "__builtins__": true}
 	return func(src []byte, start int) bool {
@@ -235,13 +236,22 @@ func builtinCallFilter(name string) func(src []byte, start int) bool {
 			p--
 		}
 		if p < 0 || src[p] != '.' {
-			return true // bare call
+			q := p
+			for q >= 0 && isIdentByte(src[q]) {
+				q--
+			}
+			prev := string(src[q+1 : p+1])
+			return prev != "def" && prev != "class"
 		}
-		q := p - 1
+		p--
+		for p >= 0 && (src[p] == ' ' || src[p] == '\t') {
+			p--
+		}
+		q := p
 		for q >= 0 && (isIdentByte(src[q]) || src[q] == '.') {
 			q--
 		}
-		receiver := string(src[q+1 : p])
+		receiver := string(src[q+1 : p+1])
 		return allowed[receiver]
 	}
 }

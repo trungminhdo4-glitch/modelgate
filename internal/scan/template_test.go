@@ -96,6 +96,134 @@ func TestAnalyzeDetectsTokenizerAndStandaloneJinjaTemplates(t *testing.T) {
 	}
 }
 
+func TestAnalyzeJinjaSkipsAndLimitsRecordCoverage(t *testing.T) {
+	t.Parallel()
+
+	t.Run("oversized_tree_entry", func(t *testing.T) {
+		t.Parallel()
+		srv := synth(t, testserver.Config{
+			ID:       "org/big-jinja",
+			RepoType: hf.RepoModel,
+			Current:  fixtureRev,
+			Revisions: map[string][]testserver.File{fixtureRev: {
+				{Path: "config.json", Content: []byte(`{"model_type":"llama"}`)},
+				{Path: "chat_template.jinja", Content: []byte(`{{ messages }}`), Size: 2 << 20},
+			}},
+		})
+		res, err := Analyze(context.Background(), fetcher(t, srv), Options{RepoID: "org/big-jinja"})
+		if err != nil {
+			t.Fatalf("Analyze: %v", err)
+		}
+		if !hasRule(res.Findings, RuleLimit) {
+			t.Fatalf("expected %s finding for oversized .jinja, got %+v", RuleLimit, res.Findings)
+		}
+		if res.Coverage.Complete {
+			t.Fatalf("Coverage.Complete must be false when .jinja is oversized: %+v", res.Coverage)
+		}
+		if res.Coverage.PythonFilesSkipped != 0 {
+			t.Fatalf("PythonFilesSkipped = %d, want 0", res.Coverage.PythonFilesSkipped)
+		}
+		a := artByPath(res.Coverage.Artifacts)["chat_template.jinja"]
+		if a.Status != CovNotChecked || !strings.Contains(a.Reason, "size limit") {
+			t.Fatalf("artifact coverage = %+v", a)
+		}
+	})
+
+	t.Run("oversized_http_body", func(t *testing.T) {
+		t.Parallel()
+		// Tree claims a small size, but raw response exceeds client maxRawBody (2 MiB).
+		huge := make([]byte, (2<<20)+128)
+		for i := range huge {
+			huge[i] = 'a'
+		}
+		srv := synth(t, testserver.Config{
+			ID:       "org/huge-jinja-body",
+			RepoType: hf.RepoModel,
+			Current:  fixtureRev,
+			Revisions: map[string][]testserver.File{fixtureRev: {
+				{Path: "config.json", Content: []byte(`{"model_type":"llama"}`)},
+				{Path: "chat_template.jinja", Content: huge, Size: 64},
+			}},
+		})
+		res, err := Analyze(context.Background(), fetcher(t, srv), Options{RepoID: "org/huge-jinja-body"})
+		if err != nil {
+			t.Fatalf("Analyze must not abort on ErrTooLarge .jinja: %v", err)
+		}
+		if !hasRule(res.Findings, RuleLimit) {
+			t.Fatalf("expected %s finding, got %+v", RuleLimit, res.Findings)
+		}
+		if res.Coverage.Complete {
+			t.Fatalf("Coverage.Complete must be false: %+v", res.Coverage)
+		}
+	})
+
+	t.Run("lfs_pointer", func(t *testing.T) {
+		t.Parallel()
+		srv := synth(t, testserver.Config{
+			ID:       "org/lfs-jinja",
+			RepoType: hf.RepoModel,
+			Current:  fixtureRev,
+			Revisions: map[string][]testserver.File{fixtureRev: {
+				{Path: "config.json", Content: []byte(`{"model_type":"llama"}`)},
+				{
+					Path:    "chat_template.jinja",
+					Content: []byte("version https://git-lfs.github.com/spec/v1\noid sha256:fixture\nsize 1024\n"),
+					LFSOID:  "fixture",
+				},
+			}},
+		})
+		res, err := Analyze(context.Background(), fetcher(t, srv), Options{RepoID: "org/lfs-jinja"})
+		if err != nil {
+			t.Fatalf("Analyze: %v", err)
+		}
+		if !hasRule(res.Findings, RuleLFS) {
+			t.Fatalf("expected %s finding for LFS .jinja, got %+v", RuleLFS, res.Findings)
+		}
+		if res.Coverage.Complete {
+			t.Fatalf("Coverage.Complete must be false when .jinja is LFS pointer: %+v", res.Coverage)
+		}
+		if res.Coverage.PythonFilesSkipped != 0 {
+			t.Fatalf("PythonFilesSkipped = %d, want 0 for LFS .jinja", res.Coverage.PythonFilesSkipped)
+		}
+		a := artByPath(res.Coverage.Artifacts)["chat_template.jinja"]
+		if a.Status != CovNotChecked || !strings.Contains(a.Reason, "Git LFS") {
+			t.Fatalf("artifact coverage = %+v", a)
+		}
+	})
+
+	t.Run("file_limit", func(t *testing.T) {
+		t.Parallel()
+		srv := synth(t, testserver.Config{
+			ID:       "org/many-jinja",
+			RepoType: hf.RepoModel,
+			Current:  fixtureRev,
+			Revisions: map[string][]testserver.File{fixtureRev: {
+				{Path: "config.json", Content: []byte(`{"model_type":"llama"}`)},
+				{Path: "a.jinja", Content: []byte(`{{ messages }}`)},
+				{Path: "b.jinja", Content: []byte(`{{ messages }}`)},
+				{Path: "c.jinja", Content: []byte(`{{ messages }}`)},
+			}},
+		})
+		res, err := Analyze(context.Background(), fetcher(t, srv), Options{RepoID: "org/many-jinja", MaxFiles: 2})
+		if err != nil {
+			t.Fatalf("Analyze: %v", err)
+		}
+		if !hasRule(res.Findings, RuleLimit) {
+			t.Fatalf("expected %s finding when .jinja exceeds MaxFiles, got %+v", RuleLimit, res.Findings)
+		}
+		if res.Coverage.Complete {
+			t.Fatalf("Coverage.Complete must be false when .jinja exceeds MaxFiles: %+v", res.Coverage)
+		}
+		fams := famByName(res.Coverage.RuleFamilies)
+		if fams["python_patterns"].Status != CovNotChecked {
+			t.Fatalf("chat template limit must not flip python_patterns to unknown: %+v", fams["python_patterns"])
+		}
+		if fams["chat_templates"].Status != CovPartial || fams["chat_templates"].Checked != 2 || fams["chat_templates"].InScope != 3 {
+			t.Fatalf("chat_templates family = %+v", fams["chat_templates"])
+		}
+	})
+}
+
 func FuzzScanChatTemplate(f *testing.F) {
 	f.Add("{{ message['content'] }}")
 	f.Add("{{ ''.__class__ }}")

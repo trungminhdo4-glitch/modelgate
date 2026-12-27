@@ -246,6 +246,8 @@ func classifyArtifact(p string, res *Result, analyzed, targets map[string]bool, 
 		if pythonFileLimit {
 			a.Reason = "Python file not analysed (not referenced by auto_map, or cut by the file limit)"
 		}
+	case strings.HasSuffix(lower, ".jinja") && skip != "":
+		a.Status, a.Reason = CovNotChecked, skip
 	case strings.HasSuffix(lower, ".jinja"):
 		a.Status = CovNotChecked
 		a.Reason = "Jinja2 template file was not inspected (nested path, oversized, or skipped by limit)"

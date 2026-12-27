@@ -138,3 +138,27 @@ func TestMaskPythonFStringsPreservesExpressions(t *testing.T) {
 		})
 	}
 }
+
+func TestMaskPythonExplicitLineContinuation(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		src  string
+		want string
+	}{
+		{"lf continuation", "eval\\\n(x)\n", "eval \n(x)\n"},
+		{"crlf continuation", "os.\\\r\nsystem('id')\n", "os.  \nsystem(    )\n"},
+		{"trailing backslash without newline", "x = 1\\", "x = 1\\"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := maskPython([]byte(tc.src))
+			if !sameShape([]byte(tc.src), got) {
+				t.Fatalf("shape changed for %q: got %q", tc.src, got)
+			}
+			if string(got) != tc.want {
+				t.Fatalf("maskPython(%q) = %q, want %q", tc.src, got, tc.want)
+			}
+		})
+	}
+}
