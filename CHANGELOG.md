@@ -11,6 +11,8 @@ signing and support policy.
 
 ### Added
 
+* `MG-ENC-003` (high): the file declares an encoding such as UTF-7 or
+  `unicode_escape`, with which Python can run other code than the text shows.
 * `archive_containers` rule family in `scan_coverage.rule_families`
   (MG-ARCHIVE-001, MG-KERAS-001): counts ZIP containers and stream archives
   and reports how many had their full entry metadata inspected.
@@ -94,6 +96,8 @@ signing and support policy.
 * Code inside f-string expressions (`f"{os.system(...)}"`) is scanned in addition
   to the code around it. It was blanked like plain string text, so calls hidden
   there were missed.
+* Names written with Unicode look-alikes that Python reads as ASCII, such as
+  `ｅval(x)` with a fullwidth e, are matched like their ASCII spelling.
 * Code after a lone CR, an import after a form feed, and an import right after a
   byte order mark are scanned. Python runs them, but the rules did not see them.
 * `pin` and the SBOM include every tree entry that is not a directory. An entry

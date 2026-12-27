@@ -8,6 +8,7 @@ references:
 author: 'trung-dev'
 date: 2026-11-11
 tags:
+  - attack.t1027
   - attack.t1041
   - attack.t1059.006
   - attack.t1095
@@ -49,6 +50,11 @@ detection:
     - 'b64decode('
     - 'eval('
     - 'exec('
+  sel_mg_enc_003:
+    - 'coding: utf-7'
+    - 'coding: utf7'
+    - 'coding: unicode_escape'
+    - 'coding: raw_unicode_escape'
   sel_mg_exec_001:
     - 'eval('
     - 'builtins.eval('

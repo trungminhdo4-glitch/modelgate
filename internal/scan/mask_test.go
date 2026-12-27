@@ -86,6 +86,9 @@ func FuzzMaskPython(f *testing.F) {
 		f.Add([]byte(s))
 	}
 	f.Fuzz(func(t *testing.T, src []byte) {
+		if bytes.Count(foldIdentifiers(src), []byte("\n")) != bytes.Count(src, []byte("\n")) {
+			t.Fatalf("line count changed for %q", src)
+		}
 		out := maskPython(src)
 		if !sameShape(src, out) || !sameShape(src, maskPythonFStrings(src)) {
 			t.Fatalf("shape changed for %q", src)
