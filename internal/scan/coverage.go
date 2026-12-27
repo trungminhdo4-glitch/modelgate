@@ -84,7 +84,9 @@ func ComputeCoverage(res *Result) Coverage {
 				reasonsSet["file_limit_reached"] = struct{}{}
 			}
 		case RuleLFS:
-			cov.PythonFilesSkipped++
+			if strings.HasSuffix(strings.ToLower(f.File), ".py") {
+				cov.PythonFilesSkipped++
+			}
 			reasonsSet["lfs_or_size_skipped"] = struct{}{}
 		case RuleAutoMapMiss:
 			cov.AutoMapUnverified++

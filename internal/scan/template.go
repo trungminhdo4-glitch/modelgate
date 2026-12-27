@@ -2,6 +2,7 @@ package scan
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path"
 	"regexp"
@@ -233,22 +234,38 @@ func (a *analyzer) chatTemplateFindings(ctx context.Context, tokenizerCfg *Model
 	}
 	sort.Strings(jinjaFiles)
 	if len(jinjaFiles) > a.opts.MaxFiles {
+		findings = append(findings, finding.Finding{
+			Rule:        RuleLimit,
+			Severity:    finding.SeverityMedium,
+			Title:       "Chat template file limit reached",
+			Message:     fmt.Sprintf("Repository has %d standalone .jinja chat template(s); only the first %d were analyzed.", len(jinjaFiles), a.opts.MaxFiles),
+			Remediation: "Review the remaining chat template files manually before loading the tokenizer.",
+		})
 		jinjaFiles = jinjaFiles[:a.opts.MaxFiles]
 	}
 
 	for _, file := range jinjaFiles {
-		entry := a.fileIndex[file]
-		if entry.Size > a.opts.MaxFileBytes {
-			continue
-		}
-		raw, err := a.f.Raw(ctx, a.opts.RepoType, a.opts.RepoID, a.rev, file)
+		raw, err := a.fetch(ctx, file, a.opts.MaxFileBytes)
 		if err != nil {
+			var se *skipError
+			if errors.As(err, &se) {
+				findings = append(findings, se.f)
+				continue
+			}
 			if hf.IsNotFound(err) {
 				continue
 			}
 			return analyzed, findings, fmt.Errorf("reading %s: %w", file, err)
 		}
-		if int64(len(raw)) > a.opts.MaxFileBytes || isLFSPointer(raw) {
+		if isLFSPointer(raw) {
+			findings = append(findings, finding.Finding{
+				Rule:        RuleLFS,
+				Severity:    finding.SeverityMedium,
+				Title:       "Chat template stored via Git LFS, content not analyzed",
+				Message:     fmt.Sprintf("%s is a Git LFS pointer; ModelGate does not download LFS objects.", file),
+				File:        file,
+				Remediation: "Retrieve and review the chat template out-of-band before loading the tokenizer.",
+			})
 			continue
 		}
 		analyzed = append(analyzed, file)

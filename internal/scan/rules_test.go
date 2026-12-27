@@ -86,11 +86,48 @@ func TestAnalyzePythonIgnoresMethodEval(t *testing.T) {
 		"model.eval()\n",
 		"self.eval()\n",
 		"cursor.exec('select 1')\n",
+		"def eval(self):\n    return self\n",
+		"class eval(object):\n    pass\n",
+		"def exec(self, cmd):\n    return cmd\n",
 	} {
 		fs := AnalyzePython("fixture.py", []byte(code))
 		if hasRule(fs, "MG-EXEC-001") || hasRule(fs, "MG-EXEC-002") {
-			t.Fatalf("method call in %q wrongly flagged: %+v", code, fs)
+			t.Fatalf("method/definition in %q wrongly flagged: %+v", code, fs)
 		}
+	}
+}
+
+func TestAnalyzePythonLineContinuationAndDotWhitespace(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name, src, rule string
+		line            int
+	}{
+		{"os backslash lf", "import os\nos.\\\nsystem('id')\n", "MG-CMD-001", 2},
+		{"os backslash crlf", "import os\nos.\\\r\nsystem('id')\n", "MG-CMD-001", 2},
+		{"os dot spaces", "import os\nos . system('id')\n", "MG-CMD-001", 2},
+		{"subprocess backslash", "import subprocess\nsubprocess.\\\nPopen(['id'])\n", "MG-CMD-002", 2},
+		{"eval backslash before paren", "eval\\\n(payload)\n", "MG-EXEC-001", 1},
+		{"exec backslash crlf", "exec\\\r\n(payload)\n", "MG-EXEC-002", 1},
+		{"builtins dot spaces eval", "builtins . eval(payload)\n", "MG-EXEC-001", 1},
+		{"dunder builtins dot spaces exec", "__builtins__ . exec(payload)\n", "MG-EXEC-002", 1},
+		{"eval after float literal newline", "x = 1.\neval(payload)\n", "MG-EXEC-001", 2},
+		{"pickle backslash", "import pickle\npickle.\\\nloads(blob)\n", "MG-DESER-001", 2},
+		{"torch backslash", "import torch\ntorch.\\\nload('w.bin')\n", "MG-DESER-002", 2},
+		{"requests dot spaces", "import requests\nrequests . post('http://x.invalid')\n", "MG-NET-001", 2},
+		{"ctypes dot spaces", "import ctypes\nctypes . CDLL('x.so')\n", "MG-LIB-001", 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := AnalyzePython("m.py", []byte(tc.src))
+			if !hasRule(got, tc.rule) {
+				t.Fatalf("want %s for %q, got %+v", tc.rule, tc.src, got)
+			}
+			if f := ruleFor(got, tc.rule); f.Line != tc.line {
+				t.Fatalf("line = %d, want %d (finding=%+v)", f.Line, tc.line, f)
+			}
+		})
 	}
 }
 
