@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/trungminhdo4-glitch/modelgate/internal/scan"
@@ -107,16 +108,33 @@ func Build(res *scan.Result, opts Options) *BOM {
 	if opts.ToolVersion == "" {
 		opts.ToolVersion = "dev"
 	}
-	modelRef := "model/" + res.RepoID + "@" + res.Revision
+	repoType := res.RepoType
+	if repoType == "" {
+		repoType = "model"
+	}
+	rootRef := repoType + "/" + res.RepoID + "@" + res.Revision
 	componentType := "machine-learning-model"
-	if res.RepoType == "dataset" {
-		componentType = "file"
+	if repoType == "dataset" {
+		componentType = "data"
+	}
+
+	metaProps := []Property{
+		{Name: "modelgate:homepage", Value: opts.Homepage},
+		{Name: "modelgate:trust_remote_code.auto_map", Value: fmt.Sprintf("%d", res.Trust.AutoMapCount)},
+		{Name: "modelgate:trust_remote_code.card_mentions", Value: fmt.Sprintf("%d", res.Trust.CardMentions)},
+		{Name: "modelgate:scan_coverage.complete", Value: fmt.Sprintf("%t", res.Coverage.Complete)},
+	}
+	if len(res.Coverage.UnverifiedReasons) > 0 {
+		metaProps = append(metaProps, Property{
+			Name:  "modelgate:scan_coverage.unverified_reasons",
+			Value: strings.Join(res.Coverage.UnverifiedReasons, ","),
+		})
 	}
 
 	bom := &BOM{
 		BOMFormat:    "CycloneDX",
 		SpecVersion:  SpecVersion,
-		SerialNumber: "urn:uuid:" + stableUUID(fmt.Sprintf("modelgate:sbom:%s@%s", res.RepoID, res.Revision)),
+		SerialNumber: "urn:uuid:" + stableUUID(fmt.Sprintf("modelgate:sbom:%s:%s@%s", repoType, res.RepoID, res.Revision)),
 		Version:      1,
 		Metadata: Metadata{
 			Timestamp: opts.Timestamp.UTC().Format(time.RFC3339),
@@ -126,21 +144,17 @@ func Build(res *scan.Result, opts Options) *BOM {
 				Version: opts.ToolVersion,
 			}},
 			Component: Component{
-				BOMRef:  modelRef,
+				BOMRef:  rootRef,
 				Type:    componentType,
 				Name:    res.RepoID,
 				Version: res.Revision,
 				Properties: []Property{
 					{Name: "modelgate:repository_url", Value: repositoryURL(res)},
-					{Name: "modelgate:repo_type", Value: res.RepoType},
+					{Name: "modelgate:repo_type", Value: repoType},
 					{Name: "modelgate:mode", Value: "static-read-only"},
 				},
 			},
-			Properties: []Property{
-				{Name: "modelgate:homepage", Value: opts.Homepage},
-				{Name: "modelgate:trust_remote_code.auto_map", Value: fmt.Sprintf("%d", res.Trust.AutoMapCount)},
-				{Name: "modelgate:trust_remote_code.card_mentions", Value: fmt.Sprintf("%d", res.Trust.CardMentions)},
-			},
+			Properties: metaProps,
 		},
 	}
 
@@ -149,7 +163,11 @@ func Build(res *scan.Result, opts Options) *BOM {
 		if e.Type != "directory" {
 			sf := scanFile{path: e.Path, oid: e.OID, size: e.Size}
 			if e.LFS != nil {
+				sf.isLFS = true
 				sf.lfsOID = e.LFS.OID
+				if e.LFS.Size > 0 {
+					sf.size = e.LFS.Size
+				}
 			}
 			entries = append(entries, sf)
 		}
@@ -162,16 +180,20 @@ func Build(res *scan.Result, opts Options) *BOM {
 
 	bom.Components = make([]Component, 0, len(entries))
 	for _, e := range entries {
+		props := []Property{
+			{Name: "modelgate:size_bytes", Value: fmt.Sprintf("%d", e.size)},
+			{Name: "modelgate:role", Value: fileRole(e.path)},
+			{Name: "modelgate:analyzed", Value: fmt.Sprintf("%t", analyzed[e.path])},
+		}
+		if e.isLFS {
+			props = append(props, Property{Name: "modelgate:lfs", Value: "true"})
+		}
 		c := Component{
-			BOMRef:  "file/" + e.path + "@" + res.Revision,
-			Type:    "file",
-			Name:    e.path,
-			Version: res.Revision,
-			Properties: []Property{
-				{Name: "modelgate:size_bytes", Value: fmt.Sprintf("%d", e.size)},
-				{Name: "modelgate:role", Value: fileRole(e.path)},
-				{Name: "modelgate:analyzed", Value: fmt.Sprintf("%t", analyzed[e.path])},
-			},
+			BOMRef:     "file/" + e.path + "@" + res.Revision,
+			Type:       "file",
+			Name:       e.path,
+			Version:    res.Revision,
+			Properties: props,
 		}
 		if e.lfsOID != "" {
 			c.Hashes = []Hash{{Alg: "SHA-256", Content: e.lfsOID}}
@@ -187,7 +209,7 @@ func Build(res *scan.Result, opts Options) *BOM {
 			Source:      Source{Name: "ModelGate static analysis"},
 			Description: fmt.Sprintf("%s — %s%s", f.Title, f.Message, fileSuffix(f.File)),
 			Ratings:     []Rating{{Severity: string(f.Severity), Method: "other"}},
-			Affects:     []Affect{{Ref: modelRef}},
+			Affects:     []Affect{{Ref: rootRef}},
 		}
 		if f.File != "" {
 			ref := "file/" + f.File + "@" + res.Revision
@@ -204,6 +226,7 @@ type scanFile struct {
 	path   string
 	oid    string
 	size   int64
+	isLFS  bool
 	lfsOID string
 }
 

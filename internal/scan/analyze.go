@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	pathpkg "path"
-	"regexp"
 	"sort"
 	"strings"
 
@@ -425,33 +424,264 @@ const fileLimitTitle = "Analysis file limit reached"
 // Relative imports as transformers' trust_remote_code loader detects them
 // (dynamic_module_utils.get_relative_imports): it downloads and imports each
 // one, recursively, so each is part of the code that runs.
-var (
-	relImportFrom  = regexp.MustCompile(`(?m)^[ \t]*from[ \t]+\.(\S+)[ \t]+import\b`)
-	relImportPlain = regexp.MustCompile(`(?m)^[ \t]*import[ \t]+\.(\S+)[ \t\r]*$`)
-)
-
+//
 // relativeImports returns the repository paths a Python file pulls in through
-// relative imports, next to the file itself. A dotted name is tried both as
-// transformers resolves it ("pkg.mod.py") and as a subpackage ("pkg/mod.py").
-// Parent-package imports ("from ..x") are ignored: transformers does not
-// support them and they could point outside the repository.
+// relative imports, next to the file itself. It masks strings/comments, joins
+// explicit backslash line continuations, folds NFKC Unicode identifiers like
+// Python (PEP 3131), and handles:
+//   - from .mod import x / from .pkg.mod import (a, b)
+//   - from . import a, b / from . import (a as x, b)
+//   - import .mod
+//   - semicolon-separated and single-line suite statements
+//
+// Parent-package imports ("from ..x", "from .. import x") are ignored:
+// transformers does not support them and they could point outside the repo.
 func relativeImports(file string, src []byte) []string {
-	src = normalizePython(src)
+	cleaned := foldIdentifiers(maskPythonJoined(normalizePython(src)))
 	dir := pathpkg.Dir(file)
+	tokens := lexRelImportTokens(cleaned)
+
 	var out []string
-	for _, re := range []*regexp.Regexp{relImportFrom, relImportPlain} {
-		for _, m := range re.FindAllSubmatch(src, -1) {
-			name := string(m[1])
-			if strings.HasPrefix(name, ".") {
-				continue
-			}
+	addModule := func(dotted string) {
+		if dotted == "" || strings.HasPrefix(dotted, ".") || strings.HasSuffix(dotted, ".") || strings.Contains(dotted, "..") {
+			return
+		}
+		slash := strings.ReplaceAll(dotted, ".", "/")
+		out = append(out,
+			pathpkg.Join(dir, dotted+".py"),
+			pathpkg.Join(dir, slash+".py"),
+		)
+		if strings.Contains(dotted, ".") {
+			out = append(out, pathpkg.Join(dir, slash, "__init__.py"))
+		}
+	}
+	addSubmodule := func(base, name string) {
+		if name == "" || name == "*" {
+			return
+		}
+		if base == "" {
 			out = append(out,
 				pathpkg.Join(dir, name+".py"),
-				pathpkg.Join(dir, strings.ReplaceAll(name, ".", "/")+".py"),
+				pathpkg.Join(dir, name, "__init__.py"),
 			)
+			return
+		}
+		slashBase := strings.ReplaceAll(base, ".", "/")
+		out = append(out,
+			pathpkg.Join(dir, slashBase, "__init__.py"),
+			pathpkg.Join(dir, slashBase, name+".py"),
+			pathpkg.Join(dir, slashBase, name, "__init__.py"),
+		)
+	}
+
+	atStmtStart := true
+	depth := 0
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
+		switch tok.kind {
+		case relTokNewline, relTokSemi:
+			if depth == 0 {
+				atStmtStart = true
+			}
+			continue
+		case relTokColon:
+			if depth == 0 {
+				atStmtStart = true
+			}
+			continue
+		case relTokLParen:
+			depth++
+			atStmtStart = false
+			continue
+		case relTokRParen:
+			if depth > 0 {
+				depth--
+			}
+			atStmtStart = false
+			continue
+		}
+
+		if !atStmtStart || depth != 0 || tok.kind != relTokIdent {
+			atStmtStart = false
+			continue
+		}
+		atStmtStart = false
+
+		switch tok.val {
+		case "from":
+			j := i + 1
+			dots := 0
+			for j < len(tokens) && tokens[j].kind == relTokDot {
+				dots++
+				j++
+			}
+			if dots != 1 {
+				// Not a current-package relative import (0 dots = absolute, >=2 = parent).
+				continue
+			}
+			// Optional dotted module name after the single dot.
+			var modParts []string
+			if j < len(tokens) && tokens[j].kind == relTokIdent && tokens[j].val != "import" {
+				modParts = append(modParts, tokens[j].val)
+				j++
+				for j+1 < len(tokens) && tokens[j].kind == relTokDot && tokens[j+1].kind == relTokIdent {
+					modParts = append(modParts, tokens[j+1].val)
+					j += 2
+				}
+			}
+			if j >= len(tokens) || tokens[j].kind != relTokIdent || tokens[j].val != "import" {
+				continue
+			}
+			j++ // consume "import"
+			base := strings.Join(modParts, ".")
+			if base != "" {
+				addModule(base)
+			}
+
+			// Parse imported names: either parenthesized (may span newlines) or
+			// comma-separated until newline or semicolon.
+			inParen := false
+			if j < len(tokens) && tokens[j].kind == relTokLParen {
+				inParen = true
+				j++
+			}
+			expectName := true
+			skipAlias := false
+			for j < len(tokens) {
+				t := tokens[j]
+				if inParen {
+					if t.kind == relTokRParen {
+						j++
+						break
+					}
+					if t.kind == relTokNewline {
+						j++
+						continue
+					}
+				} else if t.kind == relTokNewline || t.kind == relTokSemi {
+					break
+				}
+				switch t.kind {
+				case relTokComma:
+					expectName = true
+					skipAlias = false
+				case relTokIdent:
+					if skipAlias {
+						skipAlias = false
+					} else if t.val == "as" {
+						skipAlias = true
+					} else if expectName {
+						addSubmodule(base, t.val)
+						expectName = false
+					}
+				default:
+					expectName = false
+				}
+				j++
+			}
+			i = j - 1
+
+		case "import":
+			j := i + 1
+			for j < len(tokens) && tokens[j].kind != relTokNewline && tokens[j].kind != relTokSemi {
+				if tokens[j].kind == relTokComma {
+					j++
+					continue
+				}
+				dots := 0
+				for j < len(tokens) && tokens[j].kind == relTokDot {
+					dots++
+					j++
+				}
+				if dots == 1 && j < len(tokens) && tokens[j].kind == relTokIdent {
+					parts := []string{tokens[j].val}
+					j++
+					for j+1 < len(tokens) && tokens[j].kind == relTokDot && tokens[j+1].kind == relTokIdent {
+						parts = append(parts, tokens[j+1].val)
+						j += 2
+					}
+					addModule(strings.Join(parts, "."))
+				}
+				// Skip optional "as alias" or anything up to next comma/stmt end.
+				for j < len(tokens) && tokens[j].kind != relTokComma && tokens[j].kind != relTokNewline && tokens[j].kind != relTokSemi {
+					j++
+				}
+			}
+			i = j - 1
 		}
 	}
 	return uniqueSorted(out)
+}
+
+type relTokKind uint8
+
+const (
+	relTokIdent relTokKind = iota
+	relTokDot
+	relTokComma
+	relTokLParen
+	relTokRParen
+	relTokSemi
+	relTokColon
+	relTokNewline
+	relTokOther
+)
+
+type relTok struct {
+	kind relTokKind
+	val  string
+}
+
+func lexRelImportTokens(src []byte) []relTok {
+	var out []relTok
+	n := len(src)
+	for i := 0; i < n; {
+		c := src[i]
+		switch {
+		case c == ' ' || c == '\t' || c == '\r':
+			i++
+		case c == '\n':
+			out = append(out, relTok{kind: relTokNewline})
+			i++
+		case c == '.':
+			out = append(out, relTok{kind: relTokDot})
+			i++
+		case c == ',':
+			out = append(out, relTok{kind: relTokComma})
+			i++
+		case c == '(' || c == '[' || c == '{':
+			out = append(out, relTok{kind: relTokLParen})
+			i++
+		case c == ')' || c == ']' || c == '}':
+			out = append(out, relTok{kind: relTokRParen})
+			i++
+		case c == ';':
+			out = append(out, relTok{kind: relTokSemi})
+			i++
+		case c == ':':
+			out = append(out, relTok{kind: relTokColon})
+			i++
+		case isRelIdentStart(c):
+			start := i
+			i++
+			for i < n && isRelIdentCont(src[i]) {
+				i++
+			}
+			out = append(out, relTok{kind: relTokIdent, val: string(src[start:i])})
+		default:
+			out = append(out, relTok{kind: relTokOther})
+			i++
+		}
+	}
+	return out
+}
+
+func isRelIdentStart(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 0x80
+}
+
+func isRelIdentCont(c byte) bool {
+	return isRelIdentStart(c) || (c >= '0' && c <= '9')
 }
 
 // errSkipped is the sentinel every skipError matches. A skip carries its
@@ -908,6 +1138,20 @@ func (a *analyzer) scanTarget(ctx context.Context, path string) ([]finding.Findi
 			Message:     fmt.Sprintf("auto_map references %q but the file is not in the repository tree.", path),
 			File:        path,
 			Remediation: "Loading would fail or fetch unexpected content; inspect the repository before use.",
+		}}
+	}
+	if entry.LFS != nil {
+		msg := fmt.Sprintf("%s is a Git LFS object; ModelGate does not download LFS objects.", path)
+		if entry.LFS.Size > 0 {
+			msg = fmt.Sprintf("%s is a Git LFS object (%d bytes); ModelGate does not download LFS objects.", path, entry.LFS.Size)
+		}
+		return nil, nil, &skipError{f: finding.Finding{
+			Rule:        RuleLFS,
+			Severity:    finding.SeverityMedium,
+			Title:       "Target stored via Git LFS, content not analyzed",
+			Message:     msg,
+			File:        path,
+			Remediation: "Retrieve and review the object out-of-band if you need assurance.",
 		}}
 	}
 	if entry.Size > a.opts.MaxFileBytes {

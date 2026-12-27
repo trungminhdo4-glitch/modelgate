@@ -283,7 +283,7 @@ func TestAnalyzePythonLookalikeTextStaysQuiet(t *testing.T) {
 func TestRelativeImportsReadsLinesLikePython(t *testing.T) {
 	t.Parallel()
 	for _, src := range []string{"x = 1\rfrom .helper import f\r", "\ffrom .helper import f\n", "x = 1\rimport .helper\ry = 2\r"} {
-		if got := relativeImports("m.py", []byte(src)); len(got) != 1 || got[0] != "helper.py" {
+		if got := relativeImports("m.py", []byte(src)); !containsString(got, "helper.py") {
 			t.Fatalf("helper.py not found for %q: %v", src, got)
 		}
 	}

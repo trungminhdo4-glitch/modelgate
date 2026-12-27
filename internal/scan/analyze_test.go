@@ -429,12 +429,93 @@ func TestAnalyzeRelativeImportsRespectFileLimit(t *testing.T) {
 func TestRelativeImports(t *testing.T) {
 	t.Parallel()
 	src := []byte("from .a import x\n  from .pkg.mod import y\nimport .b\n# from .commented import z\nfrom ..up import w\nfrom . import v\nx = 'from .str import u'\n")
-	got := strings.Join(relativeImports("sub/m.py", src), ",")
-	want := "sub/a.py,sub/b.py,sub/pkg.mod.py,sub/pkg/mod.py"
-	if got != want {
-		t.Fatalf("relativeImports = %q, want %q", got, want)
+	got := relativeImports("sub/m.py", src)
+	for _, want := range []string{"sub/a.py", "sub/b.py", "sub/pkg.mod.py", "sub/pkg/mod.py", "sub/v.py"} {
+		if !containsString(got, want) {
+			t.Fatalf("relativeImports missing %q: got %v", want, got)
+		}
+	}
+	for _, forbidden := range []string{"sub/commented.py", "sub/up.py", "sub/str.py", "up.py"} {
+		if containsString(got, forbidden) {
+			t.Fatalf("relativeImports must not include %q: got %v", forbidden, got)
+		}
 	}
 }
+
+func TestRelativeImportsHardenedForms(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name      string
+		file      string
+		src       string
+		want      []string
+		forbidden []string
+	}{
+		{
+			name:      "from-dot-import-multiple-with-aliases",
+			file:      "m.py",
+			src:       "from . import alpha, beta as alias_b, gamma\n",
+			want:      []string{"alpha.py", "beta.py", "gamma.py"},
+			forbidden: []string{"alias_b.py"},
+		},
+		{
+			name:      "multiline-parenthesized-pkg-import",
+			file:      "sub/m.py",
+			src:       "from .pkg import (\n    # comment\n    mod_a as a,\n    mod_b,\n)\n",
+			want:      []string{"sub/pkg.py", "sub/pkg/__init__.py", "sub/pkg/mod_a.py", "sub/pkg/mod_b.py"},
+			forbidden: []string{"sub/pkg/a.py", "sub/pkg/comment.py"},
+		},
+		{
+			name:      "multiline-parenthesized-from-dot",
+			file:      "m.py",
+			src:       "from . import (\n    first,\n    second as s,\n)\n",
+			want:      []string{"first.py", "second.py"},
+			forbidden: []string{"s.py"},
+		},
+		{
+			name:      "semicolon-separated",
+			file:      "m.py",
+			src:       "x = 1; from . import hidden_a; from .pkg import hidden_b\n",
+			want:      []string{"hidden_a.py", "pkg.py", "pkg/hidden_b.py"},
+			forbidden: []string{"x.py"},
+		},
+		{
+			name:      "backslash-line-continuation",
+			file:      "m.py",
+			src:       "from . \\\n import cont_a, \\\n cont_b\n",
+			want:      []string{"cont_a.py", "cont_b.py"},
+		},
+		{
+			name:      "nfkc-unicode-identifiers",
+			file:      "m.py",
+			src:       "from .\uff48\uff45\uff4c\uff50\uff45\uff52 import run\nfrom . import \uff50\uff41\uff59\uff4c\uff4f\uff41\uff44\n",
+			want:      []string{"helper.py", "payload.py"},
+		},
+		{
+			name:      "parent-package-ignored",
+			file:      "sub/m.py",
+			src:       "from .. import secret\nfrom ..parent import evil\nfrom . . import sneaky\n",
+			forbidden: []string{"secret.py", "parent.py", "evil.py", "sneaky.py", "sub/secret.py", "sub/parent.py", "sub/sneaky.py"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := relativeImports(tc.file, []byte(tc.src))
+			for _, w := range tc.want {
+				if !containsString(got, w) {
+					t.Errorf("relativeImports(%q) missing %q; got %v", tc.src, w, got)
+				}
+			}
+			for _, f := range tc.forbidden {
+				if containsString(got, f) {
+					t.Errorf("relativeImports(%q) unexpectedly included %q; got %v", tc.src, f, got)
+				}
+			}
+		})
+	}
+}
+
 
 func TestAnalyzePinMismatchProducesDelta(t *testing.T) {
 	oldRev := "aaa012345678901234567890123456789012345"
