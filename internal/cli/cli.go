@@ -69,6 +69,8 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	switch args[0] {
 	case "check":
 		return a.cmdCheck(ctx, args[1:])
+	case "diff":
+		return a.cmdDiff(args[1:])
 	case "rules":
 		return a.cmdRules(args[1:])
 	case "version", "--version", "-v":
@@ -88,11 +90,12 @@ func (a *App) usage() {
 	io.WriteString(a.Err, `modelgate — static, non-executing supply-chain checks for Hugging Face repositories
 
 Usage:
-  modelgate check <repo-id> [flags]   read-only security check of one repository
-  modelgate rules [flags]             list or filter the static pattern rules
-  modelgate version                   print the version
+  modelgate check <repo-id> [flags]               read-only security check of one repository
+  modelgate diff <baseline.json> <candidate.json> compare two JSON scan reports for regressions
+  modelgate rules [flags]                         list or filter the static pattern rules
+  modelgate version                               print the version
 
-Run "modelgate check -h" for check flags.
+Run "modelgate check -h" or "modelgate diff -h" for command flags.
 `)
 }
 
@@ -333,6 +336,117 @@ func (a *App) cmdRules(args []string) int {
 		return ExitError
 	}
 	return ExitOK
+}
+
+const maxDiffReportBytes = 32 << 20 // 32 MiB cap for local JSON reports
+
+func (a *App) cmdDiff(args []string) int {
+	fs := flag.NewFlagSet("diff", flag.ContinueOnError)
+	fs.SetOutput(a.Err)
+	format := fs.String("format", "text", "output format: text or json")
+	failOnStr := fs.String("fail-on", "high", "minimum severity of new findings that fails the diff: info, low, medium, high or critical")
+	failOnCov := fs.Bool("fail-on-coverage-regression", true, "fail with exit 1 when scan coverage regresses (e.g. complete: true -> false)")
+	out := fs.String("out", "", "write the diff output to this file instead of stdout (only filesystem write)")
+	fs.Usage = func() {
+		fmt.Fprintln(a.Err, "usage: modelgate diff <baseline.json> <candidate.json> [flags]")
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(splitArgs(fs, args)); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return ExitOK
+		}
+		return ExitError
+	}
+	if fs.NArg() != 2 {
+		fmt.Fprintln(a.Err, "modelgate diff: exactly two report paths (<baseline.json> <candidate.json>) are required")
+		fs.Usage()
+		return ExitError
+	}
+	if *format != "text" && *format != "json" {
+		fmt.Fprintf(a.Err, "modelgate diff: --format must be text or json (got %q)\n", *format)
+		return ExitError
+	}
+	failOn, err := finding.ParseSeverity(*failOnStr)
+	if err != nil {
+		fmt.Fprintf(a.Err, "modelgate diff: --fail-on: %v\n", err)
+		return ExitError
+	}
+
+	baseData, err := readBoundedFile(fs.Arg(0), maxDiffReportBytes)
+	if err != nil {
+		fmt.Fprintf(a.Err, "modelgate diff: reading baseline: %v\n", err)
+		return ExitError
+	}
+	candData, err := readBoundedFile(fs.Arg(1), maxDiffReportBytes)
+	if err != nil {
+		fmt.Fprintf(a.Err, "modelgate diff: reading candidate: %v\n", err)
+		return ExitError
+	}
+
+	baseRep, err := report.ParseReport(baseData)
+	if err != nil {
+		fmt.Fprintf(a.Err, "modelgate diff: baseline report: %v\n", err)
+		return ExitError
+	}
+	candRep, err := report.ParseReport(candData)
+	if err != nil {
+		fmt.Fprintf(a.Err, "modelgate diff: candidate report: %v\n", err)
+		return ExitError
+	}
+
+	diff, err := report.Diff(baseRep, candRep, report.DiffOptions{
+		FailOn:                   failOn,
+		FailOnCoverageRegression: *failOnCov,
+	})
+	if err != nil {
+		fmt.Fprintf(a.Err, "modelgate diff: %v\n", err)
+		return ExitError
+	}
+
+	var data []byte
+	if *format == "json" {
+		data, err = diff.JSON()
+		if err != nil {
+			fmt.Fprintf(a.Err, "modelgate diff: %v\n", err)
+			return ExitError
+		}
+	} else {
+		var buf bytes.Buffer
+		if err := diff.Text(&buf); err != nil {
+			fmt.Fprintf(a.Err, "modelgate diff: %v\n", err)
+			return ExitError
+		}
+		data = buf.Bytes()
+	}
+
+	if *out != "" {
+		if err := os.WriteFile(*out, data, 0o644); err != nil {
+			fmt.Fprintf(a.Err, "modelgate diff: writing --out: %v\n", err)
+			return ExitError
+		}
+	} else {
+		if _, err := a.Out.Write(data); err != nil {
+			fmt.Fprintf(a.Err, "modelgate diff: writing output: %v\n", err)
+			return ExitError
+		}
+	}
+	return diff.Summary.ExitCode
+}
+
+func readBoundedFile(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("%s exceeds %d-byte limit", path, maxBytes)
+	}
+	return data, nil
 }
 
 // splitArgs reorders argv so that flags and their values precede the

@@ -48,9 +48,20 @@ func maskPythonFStrings(src []byte) []byte {
 	return out
 }
 
+// maskPythonJoined is maskPython with explicit backslash line continuations
+// collapsed into spaces so multi-line statements read as one logical line.
+// Line numbers are not preserved; use only where line offsets are unneeded.
+func maskPythonJoined(src []byte) []byte {
+	out := make([]byte, len(src))
+	copy(out, src)
+	masker{out: out, joinLines: true}.code(0, false)
+	return out
+}
+
 type masker struct {
-	out      []byte
-	fstrings bool // keep f-string expressions visible
+	out       []byte
+	fstrings  bool // keep f-string expressions visible
+	joinLines bool // collapse explicit \\\r?\n continuations into spaces
 }
 
 // isFStringPrefix reports whether the quote opening at qIdx is preceded by a
@@ -107,11 +118,17 @@ func (m masker) code(i int, inExpr bool) int {
 			// moving the newline, so line numbers and byte length stay exact.
 			if i+2 < n && out[i+1] == '\r' && out[i+2] == '\n' {
 				out[i], out[i+1] = ' ', ' '
+				if m.joinLines {
+					out[i+2] = ' '
+				}
 				i += 3
 				continue
 			}
 			if i+1 < n && out[i+1] == '\n' {
 				out[i] = ' '
+				if m.joinLines {
+					out[i+1] = ' '
+				}
 				i += 2
 				continue
 			}

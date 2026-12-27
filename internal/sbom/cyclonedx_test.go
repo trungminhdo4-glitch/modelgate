@@ -140,8 +140,70 @@ func TestBuildDatasetComponentType(t *testing.T) {
 	res := fixtureResult()
 	res.RepoType = "dataset"
 	bom := Build(res, Options{Timestamp: fixedTime})
-	if bom.Metadata.Component.Type != "file" {
-		t.Fatalf("dataset component type = %q", bom.Metadata.Component.Type)
+	if bom.Metadata.Component.Type != "data" {
+		t.Fatalf("dataset component type = %q, want data", bom.Metadata.Component.Type)
+	}
+	if !strings.HasPrefix(bom.Metadata.Component.BOMRef, "dataset/") {
+		t.Fatalf("dataset bom-ref = %q, want dataset/ prefix", bom.Metadata.Component.BOMRef)
+	}
+	// Repo-level vulnerability should reference the dataset component, not model/.
+	if got := bom.Vulnerabilities[1].Affects[0].Ref; !strings.HasPrefix(got, "dataset/") {
+		t.Fatalf("dataset vuln affects = %q, want dataset/ prefix", got)
+	}
+}
+
+func TestSerialNumberDistinguishesModelAndDataset(t *testing.T) {
+	t.Parallel()
+	modelRes := fixtureResult()
+	modelRes.RepoType = "model"
+	datasetRes := fixtureResult()
+	datasetRes.RepoType = "dataset"
+	modelBOM := Build(modelRes, Options{Timestamp: fixedTime})
+	datasetBOM := Build(datasetRes, Options{Timestamp: fixedTime})
+	if modelBOM.SerialNumber == datasetBOM.SerialNumber {
+		t.Fatalf("model and dataset with same repo_id and revision must not share SerialNumber %q", modelBOM.SerialNumber)
+	}
+}
+
+func TestBuildUsesLFSSizeAndCoverageMetadata(t *testing.T) {
+	t.Parallel()
+	res := fixtureResult()
+	res.Tree = []hf.TreeEntry{
+		{Type: "file", Path: "weights.safetensors", OID: "ptr123", Size: 134, LFS: &hf.LFS{OID: lfsHash, Size: 4_294_967_296}},
+		{Type: "file", Path: "config.json", OID: "cfg123", Size: 55},
+	}
+	res.Coverage = scan.Coverage{
+		Complete:          false,
+		UnverifiedReasons: []string{"lfs_or_size_skipped", "weight_headers_not_scanned"},
+	}
+	bom := Build(res, Options{Timestamp: fixedTime})
+
+	var weights Component
+	for _, c := range bom.Components {
+		if c.Name == "weights.safetensors" {
+			weights = c
+		}
+	}
+	if got := propValue(weights, "modelgate:size_bytes"); got != "4294967296" {
+		t.Fatalf("weights size_bytes = %q, want 4294967296 (from e.LFS.Size)", got)
+	}
+	if got := propValue(weights, "modelgate:lfs"); got != "true" {
+		t.Fatalf("weights lfs = %q, want true", got)
+	}
+	var completeProp, reasonsProp string
+	for _, p := range bom.Metadata.Properties {
+		switch p.Name {
+		case "modelgate:scan_coverage.complete":
+			completeProp = p.Value
+		case "modelgate:scan_coverage.unverified_reasons":
+			reasonsProp = p.Value
+		}
+	}
+	if completeProp != "false" {
+		t.Fatalf("scan_coverage.complete = %q, want false", completeProp)
+	}
+	if reasonsProp != "lfs_or_size_skipped,weight_headers_not_scanned" {
+		t.Fatalf("scan_coverage.unverified_reasons = %q", reasonsProp)
 	}
 }
 

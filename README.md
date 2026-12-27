@@ -197,9 +197,10 @@ files, no telemetry.
 ## Usage
 
 ```console
-modelgate check <repo-id> [flags]   read-only security check of one repository
-modelgate rules [flags]             list or filter the static pattern rules
-modelgate version                   print the version
+modelgate check <repo-id> [flags]               read-only security check of one repository
+modelgate diff <baseline.json> <candidate.json> compare two JSON scan reports for regressions
+modelgate rules [flags]                         list or filter the static pattern rules
+modelgate version                               print the version
 ```
 
 Important flags for `check`:
@@ -214,6 +215,31 @@ Important flags for `check`:
 | `--out` / `--sbom` | — | **the only** filesystem writes; use distinct files when supplying both flags |
 | `--api-url` | `https://huggingface.co` | Hugging Face compatible API base URL (GET only) |
 | `--timeout` | `30s` | shared deadline for repository analysis, including pinned revision checks (positive duration such as `500ms` or `2m`) |
+
+### Compare two scan snapshots offline (`modelgate diff`)
+
+```console
+modelgate diff baseline.json candidate.json
+modelgate diff baseline.json candidate.json --format json --fail-on medium
+```
+
+`diff` compares two `modelgate check --format json` reports without network
+access and reports:
+
+* **New and resolved findings** (deterministic key matching).
+* **Severity counts and weighted risk-score delta** (`info=0, low=1, medium=5, high=15, critical=40`).
+* **Coverage regression** (`scan_coverage.complete: true -> false`, missing coverage, or newly added `unverified_reasons`).
+
+Important flags for `diff`:
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--format` | `text` | `text` or `json` |
+| `--fail-on` | `high` | minimum severity of a *new* finding that triggers exit 1 |
+| `--fail-on-coverage-regression` | `true` | fail with exit 1 when scan coverage regresses |
+| `--out` | — | write the diff report to this file instead of stdout (only filesystem write) |
+
+Exit codes: **0** — no regression; **1** — new finding at or above `--fail-on`, or coverage regression (when enabled); **2** — usage, I/O, or invalid report JSON error.
 
 ### Explore the rule catalogue offline
 
@@ -244,6 +270,12 @@ CI integration examples:
 
 ```yaml
 - run: modelgate check my-org/my-model --pin "${APPROVED_SHA}" --format sarif --out results.sarif
+```
+
+```yaml
+# Snapshot regression gate in CI (fails on new >= high findings or coverage regression)
+- run: modelgate check my-org/my-model --format json --out candidate.json
+- run: modelgate diff baseline.json candidate.json --format json --out diff.json
 ```
 
 ```console
