@@ -325,11 +325,12 @@ func AnalyzePython(path string, src []byte) []finding.Finding {
 		return nil
 	}
 	src = normalizePython(src)
-	views := [][]byte{maskPython(src)}
-	if fstr := maskPythonFStrings(src); !bytes.Equal(fstr, views[0]) {
+	code := foldIdentifiers(src)
+	views := [][]byte{maskPython(code)}
+	if fstr := maskPythonFStrings(code); !bytes.Equal(fstr, views[0]) {
 		views = append(views, fstr)
 	}
-	lines := newLineIndex(src)
+	lines, codeLines := newLineIndex(src), newLineIndex(code)
 
 	var out []finding.Finding
 	seen := map[string]bool{}
@@ -346,7 +347,7 @@ func AnalyzePython(path string, src []byte) []finding.Finding {
 		if rule.ID == "MG-ENC-002" {
 			continue // chain rule is evaluated after the individual rules
 		}
-		count, first := matchRule(rule, src, views)
+		count, line := matchRule(rule, src, views, lines, codeLines)
 		if count == 0 {
 			continue
 		}
@@ -358,7 +359,6 @@ func AnalyzePython(path string, src []byte) []finding.Finding {
 		case "MG-EXEC-002":
 			hitExec = true
 		}
-		line := lines.lineAt(first)
 		add(finding.Finding{
 			Rule:        rule.ID,
 			Severity:    rule.Severity,
@@ -385,21 +385,22 @@ func AnalyzePython(path string, src []byte) []finding.Finding {
 	return out
 }
 
-// matchRule returns the number of matches and the index of the first match
+// matchRule returns the number of matches and the line of the first match
 // across structural (masked) and raw (string content) patterns. A structural
-// match found in several masked views of the file counts once.
-func matchRule(rule pyRule, src []byte, views [][]byte) (int, int) {
+// match found in several masked views of the file counts once. The offsets in
+// the views differ from those in src, only the line numbers agree.
+func matchRule(rule pyRule, src []byte, views [][]byte, srcLines, viewLines *lineIndex) (int, int) {
 	count := 0
-	first := -1
-	consider := func(idx int) {
+	first := 0
+	consider := func(line int) {
 		count++
-		if first == -1 || idx < first {
-			first = idx
+		if first == 0 || line < first {
+			first = line
 		}
 	}
 	if rule.Find != nil {
 		if idx := rule.Find(src); idx >= 0 {
-			consider(idx)
+			consider(srcLines.lineAt(idx))
 		}
 	}
 	type hit struct{ pattern, offset int }
@@ -407,7 +408,7 @@ func matchRule(rule pyRule, src []byte, views [][]byte) (int, int) {
 	considerOnce := func(pattern, idx int) {
 		if h := (hit{pattern, idx}); !seen[h] {
 			seen[h] = true
-			consider(idx)
+			consider(viewLines.lineAt(idx))
 		}
 	}
 	for _, masked := range views {
@@ -427,7 +428,7 @@ func matchRule(rule pyRule, src []byte, views [][]byte) (int, int) {
 	}
 	for _, re := range rule.Raw {
 		for _, loc := range re.FindAllIndex(src, -1) {
-			consider(loc[0])
+			consider(srcLines.lineAt(loc[0]))
 		}
 	}
 	return count, first

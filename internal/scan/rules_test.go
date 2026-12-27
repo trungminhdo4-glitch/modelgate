@@ -206,6 +206,43 @@ func TestAnalyzePythonReportsUnreadableEncoding(t *testing.T) {
 	}
 }
 
+// Python normalizes identifiers (NFKC), so these run as their ASCII spelling.
+func TestAnalyzePythonReadsIdentifiersLikePython(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name, src, rule string
+		line            int
+	}{
+		{"fullwidth letter", "x = 1\n\uff45val(c)\n", "MG-EXEC-001", 2},
+		{"mathematical letters", "import os\nos.\U0001d42c\U0001d432stem(c)\n", "MG-CMD-001", 2},
+		{"long s", "import os\nos.\u017fystem(c)\n", "MG-CMD-001", 2},
+		{"ligature of two letters", "import os\nos.sy\ufb06em(c)\n", "MG-CMD-001", 2},
+		{"imported under another spelling", "from yaml import \uff4coad as l\nl(x)\n", "MG-DESER-001", 2},
+		{"inside an f-string", "x = f\"{\uff45val(c)}\"\n", "MG-EXEC-001", 1},
+		{"after wide text on earlier lines", "# \U0001d400\U0001d400\n\n\uff45val(c)\n", "MG-EXEC-001", 3},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := AnalyzePython("m.py", []byte(tc.src))
+			if len(got) != 1 || got[0].Rule != tc.rule || got[0].Line != tc.line {
+				t.Fatalf("want %s at line %d, got %+v", tc.rule, tc.line, got)
+			}
+			if want := strings.TrimSpace(strings.Split(tc.src, "\n")[tc.line-1]); got[0].Evidence != want {
+				t.Fatalf("evidence = %q, want the original line %q", got[0].Evidence, want)
+			}
+		})
+	}
+}
+
+func TestAnalyzePythonLookalikeTextStaysQuiet(t *testing.T) {
+	t.Parallel()
+	for _, src := range []string{"# \uff45val(c)\n", "x = '\uff45val(c)'\n", "\u0435val(c)\n", "m\u1d49val(c)\n"} {
+		if got := AnalyzePython("m.py", []byte(src)); len(got) != 0 {
+			t.Fatalf("unexpected findings for %q: %+v", src, got)
+		}
+	}
+}
+
 func TestRelativeImportsReadsLinesLikePython(t *testing.T) {
 	t.Parallel()
 	for _, src := range []string{"x = 1\rfrom .helper import f\r", "\ffrom .helper import f\n", "x = 1\rimport .helper\ry = 2\r"} {
