@@ -63,6 +63,7 @@ detection:
     - 'builtins.exec('
   sel_mg_exec_003:
     - '__import__('
+    - 'importlib.import_module('
   sel_mg_lib_001:
     - 'ctypes.CDLL('
     - 'ctypes.windll('

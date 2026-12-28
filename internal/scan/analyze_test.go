@@ -480,16 +480,16 @@ func TestRelativeImportsHardenedForms(t *testing.T) {
 			forbidden: []string{"x.py"},
 		},
 		{
-			name:      "backslash-line-continuation",
-			file:      "m.py",
-			src:       "from . \\\n import cont_a, \\\n cont_b\n",
-			want:      []string{"cont_a.py", "cont_b.py"},
+			name: "backslash-line-continuation",
+			file: "m.py",
+			src:  "from . \\\n import cont_a, \\\n cont_b\n",
+			want: []string{"cont_a.py", "cont_b.py"},
 		},
 		{
-			name:      "nfkc-unicode-identifiers",
-			file:      "m.py",
-			src:       "from .\uff48\uff45\uff4c\uff50\uff45\uff52 import run\nfrom . import \uff50\uff41\uff59\uff4c\uff4f\uff41\uff44\n",
-			want:      []string{"helper.py", "payload.py"},
+			name: "nfkc-unicode-identifiers",
+			file: "m.py",
+			src:  "from .\uff48\uff45\uff4c\uff50\uff45\uff52 import run\nfrom . import \uff50\uff41\uff59\uff4c\uff4f\uff41\uff44\n",
+			want: []string{"helper.py", "payload.py"},
 		},
 		{
 			name:      "wildcard-package-init",
@@ -522,7 +522,6 @@ func TestRelativeImportsHardenedForms(t *testing.T) {
 		})
 	}
 }
-
 
 func TestAnalyzePinMismatchProducesDelta(t *testing.T) {
 	oldRev := "aaa012345678901234567890123456789012345"
